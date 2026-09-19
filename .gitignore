@@ -1,0 +1,27 @@
+# Qt Creator / qmake 构建产物
+build/
+debug/
+release/
+*.o
+*.obj
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+Makefile
+Makefile.*
+.qmake.stash
+.qmake.cache
+.qtc_clangd/
+
+# Qt Creator 本地项目设置
+.qtcreator/*.pro.user
+*.pro.user
+
+# 可执行文件与调试产物
+*.exe
+*.ilk
+
+# 系统文件
+.DS_Store
+Thumbs.db
