@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=QtGpioControl
+Name[zh_CN]=Qt GPIO 控制工具
+Comment=Control HID and WinUSB GPIO devices
+Comment[zh_CN]=控制 HID 与 WinUSB GPIO 设备
+Exec=QtGpioControl
+Icon=qtgpiocontrol
+Terminal=false
+Categories=Utility;
+StartupWMClass=QtGpioControl

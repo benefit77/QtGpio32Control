@@ -1,0 +1,41 @@
+QtGpioControl third-party notices
+=================================
+
+Qt 5
+-----
+
+The Windows package uses Qt 5.15.2 (MinGW 8.1).
+The Ubuntu 16.04 AppImage uses the distribution's Qt 5.5.1 packages.
+
+Qt is available under commercial and open-source licenses. This project
+distributes dynamically linked Qt libraries under the GNU Lesser General
+Public License version 3 (LGPL-3.0). See LGPL-3.0.txt and GPL-3.0.txt.
+
+Qt source code and licensing information:
+  https://www.qt.io/licensing/open-source-lgpl-obligations
+  https://download.qt.io/archive/qt/
+
+This project does not modify the Qt libraries. Users may replace the Qt
+libraries with compatible builds as permitted by the LGPL.
+
+WenQuanYi Micro Hei
+-------------------
+
+The embedded Chinese font is WenQuanYi Micro Hei, Copyright 2008-2009
+The WenQuanYi Project Board of Trustees and contributors. It is distributed
+under the Apache License, Version 2.0. See the font directory for NOTICE.txt
+and LICENSE-Apache-2.0.txt.
+
+Other runtime libraries
+-----------------------
+
+The Linux AppImage may contain additional dynamically linked libraries.
+Their package copyright notices are included under the AppImage documentation
+directory by linuxdeploy.
+
+Microsoft Visual C++ Redistributable
+------------------------------------
+
+The Windows package includes the unmodified Microsoft Visual C++ 2015-2019
+x64 redistributable installer for devices that do not already have the
+required runtime. Its use is governed by Microsoft's license terms.

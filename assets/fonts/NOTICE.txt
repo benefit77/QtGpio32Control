@@ -1,0 +1,19 @@
+WenQuanYi Micro Hei (文泉驿微米黑)
+
+Copyright:
+  2008-2009, The WenQuanYi Project Board of Trustees
+  2008-2009, Qianqian Fang
+  2008-2009, mozbug
+  Based in part on Google Droid fonts, Copyright 2006-2008 Google Corporation
+  and Steve Matteson, Ascender Corp.
+
+Upstream:
+  http://wenq.org/
+
+License:
+  Dual-licensed under Apache License 2.0 or GPL-3.0-or-later with Font
+  exception. This project uses the font under the Apache License 2.0; see
+  LICENSE-Apache-2.0.txt in this directory.
+
+This copy is the unmodified wqy-microhei.ttc file distributed by Ubuntu
+package fonts-wqy-microhei 0.2.0-beta-3.

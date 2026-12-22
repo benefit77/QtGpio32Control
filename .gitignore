@@ -1,4 +1,4 @@
-# Qt Creator / qmake 构建产物
+# Qt Creator / qmake build output
 build/
 debug/
 release/
@@ -14,14 +14,31 @@ Makefile.*
 .qmake.cache
 .qtc_clangd/
 
-# Qt Creator 本地项目设置
+# Qt Creator local settings
 .qtcreator/*.pro.user
 *.pro.user
 
-# 可执行文件与调试产物
+# Executables and debug symbols
 *.exe
 *.ilk
+*.pdb
 
-# 系统文件
+# Runtime USB libraries are installed by the host OS
+*.so
+*.so.*
+*.dll
+*.dylib
+
+# Keep the bundled SDK libraries in this repository
+!lib/hid/linux64/libgpiopwn.so
+!lib/hid/jetson64/libgpiopwn.so
+!lib/winusb/linux64/libgpiopwn.so
+!lib/hid/win64/libgpiopwn.dll
+!lib/winusb/win64/libgpiopwn.dll
+
+# User-provided reference archive
+32GPIO.zip
+
+# OS / editor files
 .DS_Store
 Thumbs.db

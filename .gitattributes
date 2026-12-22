@@ -1,0 +1,4 @@
+*.bat text eol=crlf
+*.sh text eol=lf
+packaging/windows/*.txt text eol=crlf
+sdk/v1.2.6/include/libgpiopwn.h text eol=lf

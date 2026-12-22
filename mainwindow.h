@@ -2,22 +2,20 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
-#include <QTimer>
-#include <QLabel>
-#include <QPushButton>
-#include <QComboBox>
-#include <QSpinBox>
-#include <QSlider>
-#include <QGroupBox>
-#include <QGridLayout>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QTabWidget>
-#include <QStatusBar>
-#include <QTextEdit>
-#include <QCheckBox>
-#include <QProgressBar>
-#include <QScrollArea>
+#include <QtGlobal>
+
+class QCheckBox;
+class QComboBox;
+class QGroupBox;
+class QLabel;
+class QPushButton;
+class QSlider;
+class QSpinBox;
+class QTabWidget;
+class QTableWidget;
+class QTextEdit;
+class QTimer;
+class GpioDriver;
 
 class MainWindow : public QMainWindow
 {
@@ -25,95 +23,129 @@ class MainWindow : public QMainWindow
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
-    ~MainWindow();
+    ~MainWindow() override;
 
 private slots:
-    // 连接管理
+    void onApiVersionChanged(int index);
+
     void on_btnConnect_clicked();
     void on_btnDisconnect_clicked();
+    void on_btnPing_clicked();
 
-    // GPIO 输入
     void on_btnRefreshInput_clicked();
     void on_inputPollTimer();
-
-    // GPIO 输出
-    void onOutputChannelToggle(int channel);
+    void onOutputChannelToggle(int channelIndex);
+    void onDoSpeedTestToggled(bool checked);
     void on_btnAllOutputHigh_clicked();
     void on_btnAllOutputLow_clicked();
     void on_btnApplyOutputs_clicked();
 
-    // PWM
     void on_btnPwmApply_clicked();
     void on_btnPwmStart_clicked();
     void on_btnPwmStop_clicked();
     void on_btnPwmRead_clicked();
+    void on_btnPwmPulseStart_clicked();
+    void on_btnPwmPulseStop_clicked();
+    void on_btnPwmPulseRefresh_clicked();
+    void on_fixedPulseTimer();
 
-    // ADC
     void on_btnAdcRead_clicked();
 
-    // DAC
     void on_btnDacApply_clicked();
     void on_btnDacStart_clicked();
     void on_btnDacStop_clicked();
     void on_btnDacRead_clicked();
 
-    // 调试日志
+    void on_btnPtoApplyFrequency_clicked();
+    void on_btnPtoStart_clicked();
+    void on_btnPtoStop_clicked();
+    void on_btnPtoRead_clicked();
+
+    void on_btnDiCounterStart_clicked();
+    void on_btnDiCounterRead_clicked();
+
     void on_btnClearLog_clicked();
 
 private:
-    void setupUI();
+    void setupUi();
     void updateConnectionState(bool connected);
-    void logMessage(const QString &msg);
+    void updateApiCapabilities();
     void updateFirmwareVersion();
-    void updateInputChannelsDisplay(uint16_t value);
-    void updateOutputChannelsDisplay(uint16_t value);
+    void updateInputChannelsDisplay(quint16 value);
+    void updateOutputChannelsDisplay(quint16 value);
+    void refreshInputLevels(bool writeLog);
+    void refreshFixedPulseStatus(quint8 channelOrder);
+    void runDoSpeedTestSlice();
+    void stopDoSpeedTest(bool completed);
+    void updateDoSpeedTestResult(bool finished);
+    void logMessage(const QString &message);
 
-    // --- UI 控件 ---
+    GpioDriver *m_driver;
+    bool m_connected;
+    int m_fixedPulseChannel;
+    int m_ptoTabIndex;
+    int m_diTabIndex;
 
-    // 连接控制
+    // Connection
+    QComboBox *cmbApiVersion;
     QPushButton *btnConnect;
     QPushButton *btnDisconnect;
+    QPushButton *btnPing;
     QLabel *lblStatus;
     QLabel *lblFirmware;
-
-    // 选项卡
     QTabWidget *tabWidget;
 
-    // ===== GPIO 页面 =====
-    // 输入通道
+    // GPIO
     QLabel *lblInputChannels[16];
     QPushButton *btnRefreshInput;
-    QCheckBox *chkAutoPoll;
-    QSpinBox *spinPollInterval;
     QTimer *inputPollTimer;
-
-    // 输出通道
     QCheckBox *chkOutputChannels[16];
     QPushButton *btnAllOutputHigh;
     QPushButton *btnAllOutputLow;
     QPushButton *btnApplyOutputs;
 
-    // ===== PWM 页面 =====
+    QComboBox *cmbDoSpeedChannel;
+    QSpinBox *spinDoSpeedDuration;
+    QPushButton *btnDoSpeedTest;
+    QLabel *lblDoSpeedResult;
+    bool m_doSpeedTestRunning;
+    int m_doSpeedTestChannel;
+    bool m_doSpeedTestLevel;
+    bool m_doSpeedTestHighSeen;
+    quint64 m_doSpeedTestFlips;
+    quint64 m_doSpeedTestCycles;
+    qint64 m_doSpeedTestEndMs;
+    qint64 m_doSpeedTestLastUiMs;
+
+    // PWM
     QComboBox *cmbPwmChannel;
     QSpinBox *spinPwmFrequency;
     QSlider *sliderPwmDuty;
     QSpinBox *spinPwmDuty;
-    QSpinBox *spinPwmOntimeSteps;
     QLabel *lblPwmDutyValue;
+    QSpinBox *spinPwmOntimeSteps;
     QPushButton *btnPwmApply;
     QPushButton *btnPwmStart;
     QPushButton *btnPwmStop;
     QPushButton *btnPwmRead;
-    QLabel *lblPwmStatus;
     QLabel *lblPwmReadFreq;
     QLabel *lblPwmReadDuty;
+    QLabel *lblPwmStatus;
 
-    // ===== ADC 页面 =====
+    QGroupBox *grpPwmFixedPulse;
+    QSpinBox *spinPwmPulseCount;
+    QPushButton *btnPwmPulseStart;
+    QPushButton *btnPwmPulseStop;
+    QPushButton *btnPwmPulseRefresh;
+    QLabel *lblPwmPulseStatus;
+    QTimer *fixedPulseTimer;
+
+    // ADC
     QComboBox *cmbAdcChannel;
     QLabel *lblAdcVoltage;
     QPushButton *btnAdcRead;
 
-    // ===== DAC 页面 =====
+    // DAC
     QComboBox *cmbDacChannel;
     QSpinBox *spinDacWeight;
     QLabel *lblDacVoltage;
@@ -124,11 +156,24 @@ private:
     QPushButton *btnDacRead;
     QLabel *lblDacStatus;
 
-    // 日志
-    QTextEdit *txtLog;
+    // PTO (WinUSB)
+    QComboBox *cmbPtoChannel;
+    QSpinBox *spinPtoFrequency;
+    QSpinBox *spinPtoPulseCount;
+    QPushButton *btnPtoApplyFrequency;
+    QPushButton *btnPtoStart;
+    QPushButton *btnPtoStop;
+    QPushButton *btnPtoRead;
+    QLabel *lblPtoStatus;
 
-    // 状态
-    bool m_connected;
+    // DI frequency counter (WinUSB)
+    QPushButton *btnDiCounterStart;
+    QPushButton *btnDiCounterRead;
+    QLabel *lblDiSummary;
+    QTableWidget *tblDiChannels;
+
+    // Log
+    QTextEdit *txtLog;
 };
 
 #endif // MAINWINDOW_H

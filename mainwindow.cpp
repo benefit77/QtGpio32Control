@@ -1,679 +1,1462 @@
 #include "mainwindow.h"
-#include <libgpiopwn.h>
-#include <QMessageBox>
-#include <QDateTime>
+#include "gpiopwndriver.h"
 
-// ============================================================
-// 旧版 API 固件的硬件资源上限
-// 参考 16-32路GPIO\旧\GPIO_函数调用说明.docx 与旧版 libgpiopwn(1.1.0)
-// ============================================================
-static const int   kGpioChannelCount = 16;    // 16 路 GPI + 16 路 GPO
-static const int   kPwmChannelCount  = 4;     // PWM 通道 1..4
-static const int   kPwmDutyMax       = 100;   // 占空比 0..100 (%)
-static const int   kAdcChannelCount  = 6;     // ADC 通道 1..6
-static const int   kDacChannelCount  = 2;     // DAC 通道 1..2
-static const int   kDacWeightMax     = 4095;  // DAC 输出电压权重 0..4095
-static const float kDacVref          = 3.3f;  // DAC 参考电压 (V)
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDateTime>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSpinBox>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QTextEdit>
+#include <QTimer>
+#include <QVBoxLayout>
+
+namespace {
+
+const int kGpioChannelCount = 16;
+const int kPwmChannelCount = 4;
+const int kPwmDutyMax = 100;
+const int kAdcChannelCount = 6;
+const int kDacChannelCount = 2;
+const int kDacWeightMax = 4095;
+const int kPtoChannelCount = 4;
+const int kDiChannelCount = 16;
+const float kDacReferenceVoltage = 3.3f;
+const int kApiIndexHid = 0;
+const int kApiIndexWinUsb = 1;
+
+QString channelLabel(int channel)
+{
+    return QStringLiteral("通道 %1").arg(channel);
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
+    , m_driver(new GpioDriver)
     , m_connected(false)
+    , m_fixedPulseChannel(1)
+    , m_ptoTabIndex(-1)
+    , m_diTabIndex(-1)
+    , m_doSpeedTestRunning(false)
+    , m_doSpeedTestChannel(1)
+    , m_doSpeedTestLevel(false)
+    , m_doSpeedTestHighSeen(false)
+    , m_doSpeedTestFlips(0)
+    , m_doSpeedTestCycles(0)
+    , m_doSpeedTestEndMs(0)
+    , m_doSpeedTestLastUiMs(0)
 {
-    setWindowTitle("GPIO 控制工具 v1.1 (旧版 API 固件)");
-    resize(850, 650);
-    setupUI();
+    setWindowTitle(QStringLiteral("GPIO 控制工具 v2.0 — HID / WinUSB"));
+    resize(1000, 780);
+    setupUi();
 
     inputPollTimer = new QTimer(this);
+    inputPollTimer->setInterval(100);
     connect(inputPollTimer, &QTimer::timeout, this, &MainWindow::on_inputPollTimer);
+
+    fixedPulseTimer = new QTimer(this);
+    fixedPulseTimer->setInterval(100);
+    connect(fixedPulseTimer, &QTimer::timeout,
+            this, &MainWindow::on_fixedPulseTimer);
+
+    const QSettings settings;
+    const int savedApiIndex = settings.value(QStringLiteral("apiVersionIndex"),
+                                             kApiIndexWinUsb).toInt();
+    cmbApiVersion->setCurrentIndex(savedApiIndex == kApiIndexHid
+                                   ? kApiIndexHid : kApiIndexWinUsb);
+    connect(cmbApiVersion,
+            static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, &MainWindow::onApiVersionChanged);
 
     updateConnectionState(false);
 }
 
 MainWindow::~MainWindow()
 {
-    if (m_connected) {
-        libgpiopwn_Deinit();
+    if (inputPollTimer) {
+        inputPollTimer->stop();
     }
+    if (fixedPulseTimer) {
+        fixedPulseTimer->stop();
+    }
+    if (m_doSpeedTestRunning && m_driver && m_driver->isLoaded()) {
+        m_driver->setOutputChannel(
+                static_cast<quint8>(m_doSpeedTestChannel), false);
+        m_doSpeedTestRunning = false;
+    }
+    delete m_driver;
+    m_driver = nullptr;
 }
 
-// ============================================================
-// UI 搭建
-// ============================================================
-void MainWindow::setupUI()
+void MainWindow::setupUi()
 {
     QWidget *centralWidget = new QWidget(this);
     setCentralWidget(centralWidget);
-
     QVBoxLayout *mainLayout = new QVBoxLayout(centralWidget);
     mainLayout->setSpacing(8);
     mainLayout->setContentsMargins(10, 10, 10, 10);
 
-    // ---- 顶部：连接控制区 ----
-    QGroupBox *grpConnection = new QGroupBox("设备连接");
-    QHBoxLayout *connLayout = new QHBoxLayout(grpConnection);
+    // Connection controls
+    QGroupBox *grpConnection = new QGroupBox(QStringLiteral("设备连接"), this);
+    QHBoxLayout *connectionLayout = new QHBoxLayout(grpConnection);
+    connectionLayout->addWidget(new QLabel(QStringLiteral("通信方式:")));
 
-    btnConnect = new QPushButton("连接设备");
-    btnDisconnect = new QPushButton("断开设备");
-    lblStatus = new QLabel("未连接");
-    lblStatus->setStyleSheet("color: red; font-weight: bold;");
-    lblFirmware = new QLabel("固件版本: --");
+    cmbApiVersion = new QComboBox();
+    cmbApiVersion->addItem(QStringLiteral("HID"));
+    cmbApiVersion->addItem(QStringLiteral("WinUSB"));
+    cmbApiVersion->setItemData(
+            kApiIndexHid,
+            QStringLiteral("HID 固定使用 V1.2.0 库，不再更新"),
+            Qt::ToolTipRole);
+    cmbApiVersion->setItemData(
+            kApiIndexWinUsb,
+            QStringLiteral("WinUSB 当前使用 V1.2.6 库，后续可直接替换升级"),
+            Qt::ToolTipRole);
+    cmbApiVersion->setMinimumWidth(245);
+    connectionLayout->addWidget(cmbApiVersion);
 
-    connLayout->addWidget(btnConnect);
-    connLayout->addWidget(btnDisconnect);
-    connLayout->addWidget(lblStatus);
-    connLayout->addWidget(lblFirmware);
-    connLayout->addStretch();
+    btnConnect = new QPushButton(QStringLiteral("连接设备"));
+    btnDisconnect = new QPushButton(QStringLiteral("断开设备"));
+    btnPing = new QPushButton(QStringLiteral("Ping"));
+    btnPing->setToolTip(QStringLiteral("发送 WinUSB 心跳检测"));
+    lblStatus = new QLabel(QStringLiteral("未连接"));
+    lblFirmware = new QLabel(QStringLiteral("固件版本: --"));
 
-    connect(btnConnect, &QPushButton::clicked, this, &MainWindow::on_btnConnect_clicked);
-    connect(btnDisconnect, &QPushButton::clicked, this, &MainWindow::on_btnDisconnect_clicked);
+    connectionLayout->addWidget(btnConnect);
+    connectionLayout->addWidget(btnDisconnect);
+    connectionLayout->addWidget(btnPing);
+    connectionLayout->addWidget(lblStatus);
+    connectionLayout->addWidget(lblFirmware);
+    connectionLayout->addStretch();
 
+    connect(btnConnect, &QPushButton::clicked,
+            this, &MainWindow::on_btnConnect_clicked);
+    connect(btnDisconnect, &QPushButton::clicked,
+            this, &MainWindow::on_btnDisconnect_clicked);
+    connect(btnPing, &QPushButton::clicked,
+            this, &MainWindow::on_btnPing_clicked);
     mainLayout->addWidget(grpConnection);
 
-    // ---- 选项卡 ----
     tabWidget = new QTabWidget();
     mainLayout->addWidget(tabWidget);
 
-    // ============================================================
-    // 页面 1: GPIO
-    // ============================================================
+    // GPIO page
     QWidget *pageGpio = new QWidget();
     QVBoxLayout *gpioLayout = new QVBoxLayout(pageGpio);
 
-    // --- 输入通道 ---
-    QGroupBox *grpInput = new QGroupBox("输入通道 (读取)");
+    QGroupBox *grpInput = new QGroupBox(QStringLiteral("输入通道（读取）"));
     QGridLayout *inputGrid = new QGridLayout(grpInput);
     inputGrid->setSpacing(6);
-
-    for (int i = 0; i < kGpioChannelCount; i++) {
-        lblInputChannels[i] = new QLabel(QString("IN%1: --").arg(i + 1));
-        lblInputChannels[i]->setMinimumWidth(90);
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        lblInputChannels[i] = new QLabel(QStringLiteral("IN%1: --").arg(i + 1));
+        lblInputChannels[i]->setMinimumWidth(105);
         lblInputChannels[i]->setAlignment(Qt::AlignCenter);
         lblInputChannels[i]->setStyleSheet(
-            "background-color: #444; color: white; padding: 4px; "
-            "border-radius: 4px; font-weight: bold;");
+                QStringLiteral("background-color:#444;color:#fff;padding:5px;"
+                               "border-radius:4px;font-weight:bold;"));
         inputGrid->addWidget(lblInputChannels[i], i / 4, i % 4);
     }
 
-    QHBoxLayout *inputCtrlLayout = new QHBoxLayout();
-    btnRefreshInput = new QPushButton("立即刷新");
-    chkAutoPoll = new QCheckBox("自动轮询");
-    spinPollInterval = new QSpinBox();
-    spinPollInterval->setRange(50, 5000);
-    spinPollInterval->setValue(200);
-    spinPollInterval->setSuffix(" ms");
-    spinPollInterval->setEnabled(false);
+    QHBoxLayout *inputControlLayout = new QHBoxLayout();
+    btnRefreshInput = new QPushButton(QStringLiteral("立即刷新"));
+    QLabel *inputPollHint =
+            new QLabel(QStringLiteral("连接后自动每 100 ms 刷新"));
+    inputPollHint->setStyleSheet(QStringLiteral("color:#666;"));
+    inputControlLayout->addWidget(btnRefreshInput);
+    inputControlLayout->addWidget(inputPollHint);
+    inputControlLayout->addStretch();
 
-    inputCtrlLayout->addWidget(btnRefreshInput);
-    inputCtrlLayout->addWidget(chkAutoPoll);
-    inputCtrlLayout->addWidget(spinPollInterval);
-    inputCtrlLayout->addStretch();
+    connect(btnRefreshInput, &QPushButton::clicked,
+            this, &MainWindow::on_btnRefreshInput_clicked);
+    gpioLayout->addWidget(grpInput);
+    gpioLayout->addLayout(inputControlLayout);
 
-    connect(btnRefreshInput, &QPushButton::clicked, this, &MainWindow::on_btnRefreshInput_clicked);
-    connect(chkAutoPoll, &QCheckBox::toggled, this, [this](bool checked) {
-        spinPollInterval->setEnabled(checked);
-        if (checked) {
-            inputPollTimer->start(spinPollInterval->value());
-        } else {
-            inputPollTimer->stop();
-        }
-    });
-    connect(spinPollInterval, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int val) {
-        if (chkAutoPoll->isChecked()) {
-            inputPollTimer->start(val);
-        }
-    });
-
-    QVBoxLayout *inputSection = new QVBoxLayout();
-    inputSection->addWidget(grpInput);
-    inputSection->addLayout(inputCtrlLayout);
-    gpioLayout->addLayout(inputSection);
-
-    // --- 输出通道 ---
-    QGroupBox *grpOutput = new QGroupBox("输出通道 (控制)");
-    QVBoxLayout *outSection = new QVBoxLayout(grpOutput);
-
-    QGridLayout *outGrid = new QGridLayout();
-    outGrid->setSpacing(6);
-    for (int i = 0; i < kGpioChannelCount; i++) {
-        chkOutputChannels[i] = new QCheckBox(QString("OUT%1").arg(i + 1));
-        chkOutputChannels[i]->setMinimumWidth(90);
-        chkOutputChannels[i]->setStyleSheet("QCheckBox { padding: 4px; }");
+    QGroupBox *grpOutput = new QGroupBox(QStringLiteral("输出通道（控制）"));
+    QVBoxLayout *outputLayout = new QVBoxLayout(grpOutput);
+    QGridLayout *outputGrid = new QGridLayout();
+    outputGrid->setSpacing(6);
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        chkOutputChannels[i] = new QCheckBox(QStringLiteral("OUT%1").arg(i + 1));
+        chkOutputChannels[i]->setMinimumWidth(105);
         connect(chkOutputChannels[i], &QCheckBox::clicked, this, [this, i]() {
             onOutputChannelToggle(i);
         });
-        outGrid->addWidget(chkOutputChannels[i], i / 4, i % 4);
+        outputGrid->addWidget(chkOutputChannels[i], i / 4, i % 4);
     }
 
-    QHBoxLayout *outCtrlLayout = new QHBoxLayout();
-    btnAllOutputHigh = new QPushButton("全部置高");
-    btnAllOutputLow = new QPushButton("全部置低");
-    btnApplyOutputs = new QPushButton("应用输出");
-
-    outCtrlLayout->addWidget(btnAllOutputHigh);
-    outCtrlLayout->addWidget(btnAllOutputLow);
-    outCtrlLayout->addWidget(btnApplyOutputs);
-    outCtrlLayout->addStretch();
-
-    connect(btnAllOutputHigh, &QPushButton::clicked, this, &MainWindow::on_btnAllOutputHigh_clicked);
-    connect(btnAllOutputLow, &QPushButton::clicked, this, &MainWindow::on_btnAllOutputLow_clicked);
-    connect(btnApplyOutputs, &QPushButton::clicked, this, &MainWindow::on_btnApplyOutputs_clicked);
-
-    outSection->addLayout(outGrid);
-    outSection->addLayout(outCtrlLayout);
-
+    QHBoxLayout *outputControlLayout = new QHBoxLayout();
+    btnAllOutputHigh = new QPushButton(QStringLiteral("全部置高"));
+    btnAllOutputLow = new QPushButton(QStringLiteral("全部置低"));
+    btnApplyOutputs = new QPushButton(QStringLiteral("应用输出"));
+    outputControlLayout->addWidget(btnAllOutputHigh);
+    outputControlLayout->addWidget(btnAllOutputLow);
+    outputControlLayout->addWidget(btnApplyOutputs);
+    outputControlLayout->addStretch();
+    connect(btnAllOutputHigh, &QPushButton::clicked,
+            this, &MainWindow::on_btnAllOutputHigh_clicked);
+    connect(btnAllOutputLow, &QPushButton::clicked,
+            this, &MainWindow::on_btnAllOutputLow_clicked);
+    connect(btnApplyOutputs, &QPushButton::clicked,
+            this, &MainWindow::on_btnApplyOutputs_clicked);
+    outputLayout->addLayout(outputGrid);
+    outputLayout->addLayout(outputControlLayout);
     gpioLayout->addWidget(grpOutput);
 
-    QLabel *lblFwHint = new QLabel(
-        "本程序按旧版 API 固件适配: 16 路 GPI / 16 路 GPO、4 路 PWM (占空比 0-100)、"
-        "6 路 ADC、2 路 DAC (权重 0-4095)");
-    lblFwHint->setStyleSheet("color: #666;");
-    gpioLayout->addWidget(lblFwHint);
+    QGroupBox *grpDoSpeedTest =
+            new QGroupBox(QStringLiteral("DO 开关速度测试"));
+    QGridLayout *doSpeedLayout = new QGridLayout(grpDoSpeedTest);
+    doSpeedLayout->addWidget(new QLabel(QStringLiteral("DO 通道:")), 0, 0);
+    cmbDoSpeedChannel = new QComboBox();
+    for (int i = 1; i <= kGpioChannelCount; ++i) {
+        cmbDoSpeedChannel->addItem(channelLabel(i));
+    }
+    doSpeedLayout->addWidget(cmbDoSpeedChannel, 0, 1);
+
+    doSpeedLayout->addWidget(new QLabel(QStringLiteral("测试时长:")), 0, 2);
+    spinDoSpeedDuration = new QSpinBox();
+    spinDoSpeedDuration->setRange(100, 60000);
+    spinDoSpeedDuration->setSingleStep(100);
+    spinDoSpeedDuration->setValue(1000);
+    spinDoSpeedDuration->setSuffix(QStringLiteral(" ms"));
+    doSpeedLayout->addWidget(spinDoSpeedDuration, 0, 3);
+
+    btnDoSpeedTest = new QPushButton(QStringLiteral("开始测试"));
+    btnDoSpeedTest->setCheckable(true);
+    btnDoSpeedTest->setMinimumWidth(100);
+    doSpeedLayout->addWidget(btnDoSpeedTest, 0, 4);
+
+    lblDoSpeedResult = new QLabel(
+            QStringLiteral("成功翻转: --，完整周期: --"));
+    doSpeedLayout->addWidget(lblDoSpeedResult, 0, 5);
+    doSpeedLayout->setColumnStretch(5, 1);
+
+    QLabel *doSpeedHint = new QLabel(
+            QStringLiteral("运行时会反复切换所选 DO 的高/低电平，并通过回读确认；"
+                           "结束后自动置低。"));
+    doSpeedHint->setStyleSheet(QStringLiteral("color:#666;"));
+    doSpeedLayout->addWidget(doSpeedHint, 1, 0, 1, 6);
+    connect(btnDoSpeedTest, &QPushButton::toggled,
+            this, &MainWindow::onDoSpeedTestToggled);
+    gpioLayout->addWidget(grpDoSpeedTest);
+
+    QLabel *resourceHint = new QLabel(
+            QStringLiteral("HID 与 WinUSB 的硬件资源一致：16 路 GPI、16 路 GPO、"
+                           "4 路 PWM、6 路 ADC、2 路 DAC。"));
+    resourceHint->setStyleSheet(QStringLiteral("color:#666;"));
+    gpioLayout->addWidget(resourceHint);
     gpioLayout->addStretch();
+    tabWidget->addTab(pageGpio, QStringLiteral("GPIO 控制"));
 
-    tabWidget->addTab(pageGpio, "GPIO 控制");
-
-    // ============================================================
-    // 页面 2: PWM
-    // ============================================================
+    // PWM page
     QWidget *pagePwm = new QWidget();
     QVBoxLayout *pwmLayout = new QVBoxLayout(pagePwm);
 
-    // 通道选择
-    QHBoxLayout *pwmChLayout = new QHBoxLayout();
-    pwmChLayout->addWidget(new QLabel("PWM 通道:"));
-    cmbPwmChannel = new QComboBox();
-    for (int i = 1; i <= kPwmChannelCount; i++) cmbPwmChannel->addItem(QString("通道 %1").arg(i));
-    cmbPwmChannel->setCurrentIndex(0);
-    pwmChLayout->addWidget(cmbPwmChannel);
-    pwmChLayout->addStretch();
-    pwmLayout->addLayout(pwmChLayout);
+    QGroupBox *grpPwmContinuous = new QGroupBox(QStringLiteral("连续 PWM"));
+    QGridLayout *pwmGrid = new QGridLayout(grpPwmContinuous);
 
-    // 频率
-    QHBoxLayout *pwmFreqLayout = new QHBoxLayout();
-    pwmFreqLayout->addWidget(new QLabel("频率 (Hz):"));
+    pwmGrid->addWidget(new QLabel(QStringLiteral("PWM 通道:")), 0, 0);
+    cmbPwmChannel = new QComboBox();
+    for (int i = 1; i <= kPwmChannelCount; ++i) {
+        cmbPwmChannel->addItem(channelLabel(i));
+    }
+    pwmGrid->addWidget(cmbPwmChannel, 0, 1);
+    pwmGrid->setColumnStretch(2, 1);
+
+    pwmGrid->addWidget(new QLabel(QStringLiteral("频率 (Hz):")), 1, 0);
     spinPwmFrequency = new QSpinBox();
     spinPwmFrequency->setRange(1, 1000000);
     spinPwmFrequency->setValue(1000);
-    spinPwmFrequency->setSuffix(" Hz");
-    spinPwmFrequency->setToolTip("旧版固件会把不可行的频率自动修正为最接近的可行频率");
-    pwmFreqLayout->addWidget(spinPwmFrequency);
-    pwmFreqLayout->addStretch();
-    pwmLayout->addLayout(pwmFreqLayout);
+    spinPwmFrequency->setSuffix(QStringLiteral(" Hz"));
+    pwmGrid->addWidget(spinPwmFrequency, 1, 1);
 
-    // 占空比
+    pwmGrid->addWidget(new QLabel(QStringLiteral("占空比:")), 2, 0);
     QHBoxLayout *pwmDutyLayout = new QHBoxLayout();
-    pwmDutyLayout->addWidget(new QLabel("占空比:"));
     sliderPwmDuty = new QSlider(Qt::Horizontal);
     sliderPwmDuty->setRange(0, kPwmDutyMax);
     sliderPwmDuty->setValue(50);
     spinPwmDuty = new QSpinBox();
     spinPwmDuty->setRange(0, kPwmDutyMax);
     spinPwmDuty->setValue(50);
-    lblPwmDutyValue = new QLabel("50%");
-    connect(sliderPwmDuty, &QSlider::valueChanged, this, [this](int val) {
-        spinPwmDuty->setValue(val);
-        lblPwmDutyValue->setText(QString("%1%").arg(val));
-    });
-    connect(spinPwmDuty, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int val) {
-        sliderPwmDuty->setValue(val);
-    });
+    spinPwmDuty->setSuffix(QStringLiteral("%"));
+    lblPwmDutyValue = new QLabel(QStringLiteral("50%"));
     pwmDutyLayout->addWidget(sliderPwmDuty);
     pwmDutyLayout->addWidget(spinPwmDuty);
     pwmDutyLayout->addWidget(lblPwmDutyValue);
-    pwmLayout->addLayout(pwmDutyLayout);
+    pwmGrid->addLayout(pwmDutyLayout, 2, 1, 1, 2);
 
-    // OnTime步长
-    QHBoxLayout *pwmOntimeLayout = new QHBoxLayout();
-    pwmOntimeLayout->addWidget(new QLabel("OnTime 步长:"));
+    connect(sliderPwmDuty, &QSlider::valueChanged, this, [this](int value) {
+        spinPwmDuty->setValue(value);
+        lblPwmDutyValue->setText(QStringLiteral("%1%").arg(value));
+    });
+    connect(spinPwmDuty,
+            static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),
+            this, [this](int value) {
+        sliderPwmDuty->setValue(value);
+        lblPwmDutyValue->setText(QStringLiteral("%1%").arg(value));
+    });
+
+    pwmGrid->addWidget(new QLabel(QStringLiteral("OnTime 步长:")), 3, 0);
     spinPwmOntimeSteps = new QSpinBox();
     spinPwmOntimeSteps->setRange(0, 65535);
     spinPwmOntimeSteps->setValue(0);
-    pwmOntimeLayout->addWidget(spinPwmOntimeSteps);
-    pwmOntimeLayout->addStretch();
-    pwmLayout->addLayout(pwmOntimeLayout);
+    pwmGrid->addWidget(spinPwmOntimeSteps, 3, 1);
 
-    // 按钮
-    QHBoxLayout *pwmBtnLayout = new QHBoxLayout();
-    btnPwmApply = new QPushButton("应用设置");
-    btnPwmStart = new QPushButton("启动");
-    btnPwmStop = new QPushButton("停止");
-    btnPwmRead = new QPushButton("读取当前");
-    pwmBtnLayout->addWidget(btnPwmApply);
-    pwmBtnLayout->addWidget(btnPwmStart);
-    pwmBtnLayout->addWidget(btnPwmStop);
-    pwmBtnLayout->addWidget(btnPwmRead);
-    pwmBtnLayout->addStretch();
-    pwmLayout->addLayout(pwmBtnLayout);
+    QHBoxLayout *pwmButtonsLayout = new QHBoxLayout();
+    btnPwmApply = new QPushButton(QStringLiteral("应用设置"));
+    btnPwmStart = new QPushButton(QStringLiteral("启动"));
+    btnPwmStop = new QPushButton(QStringLiteral("停止"));
+    btnPwmRead = new QPushButton(QStringLiteral("读取当前"));
+    pwmButtonsLayout->addWidget(btnPwmApply);
+    pwmButtonsLayout->addWidget(btnPwmStart);
+    pwmButtonsLayout->addWidget(btnPwmStop);
+    pwmButtonsLayout->addWidget(btnPwmRead);
+    pwmButtonsLayout->addStretch();
+    pwmGrid->addLayout(pwmButtonsLayout, 4, 0, 1, 3);
 
-    // 读取显示
-    QHBoxLayout *pwmReadLayout = new QHBoxLayout();
-    lblPwmReadFreq = new QLabel("当前频率: --");
-    lblPwmReadDuty = new QLabel("当前占空比: --");
-    lblPwmStatus = new QLabel("状态: --");
-    pwmReadLayout->addWidget(lblPwmReadFreq);
-    pwmReadLayout->addWidget(lblPwmReadDuty);
-    pwmReadLayout->addWidget(lblPwmStatus);
-    pwmReadLayout->addStretch();
-    pwmLayout->addLayout(pwmReadLayout);
+    lblPwmReadFreq = new QLabel(QStringLiteral("当前频率: --"));
+    lblPwmReadDuty = new QLabel(QStringLiteral("当前占空比: --"));
+    lblPwmStatus = new QLabel(QStringLiteral("状态: --"));
+    pwmGrid->addWidget(lblPwmReadFreq, 5, 0);
+    pwmGrid->addWidget(lblPwmReadDuty, 5, 1);
+    pwmGrid->addWidget(lblPwmStatus, 5, 2);
 
+    connect(btnPwmApply, &QPushButton::clicked,
+            this, &MainWindow::on_btnPwmApply_clicked);
+    connect(btnPwmStart, &QPushButton::clicked,
+            this, &MainWindow::on_btnPwmStart_clicked);
+    connect(btnPwmStop, &QPushButton::clicked,
+            this, &MainWindow::on_btnPwmStop_clicked);
+    connect(btnPwmRead, &QPushButton::clicked,
+            this, &MainWindow::on_btnPwmRead_clicked);
+    pwmLayout->addWidget(grpPwmContinuous);
+
+    grpPwmFixedPulse = new QGroupBox(
+            QStringLiteral("固定脉冲输出（仅 WinUSB）"));
+    QGridLayout *fixedPulseLayout = new QGridLayout(grpPwmFixedPulse);
+    fixedPulseLayout->addWidget(new QLabel(QStringLiteral("脉冲数量:")), 0, 0);
+    spinPwmPulseCount = new QSpinBox();
+    spinPwmPulseCount->setRange(1, 1000000000);
+    spinPwmPulseCount->setValue(10);
+    fixedPulseLayout->addWidget(spinPwmPulseCount, 0, 1);
+
+    QHBoxLayout *fixedPulseButtons = new QHBoxLayout();
+    btnPwmPulseStart = new QPushButton(QStringLiteral("启动固定脉冲"));
+    btnPwmPulseStop = new QPushButton(QStringLiteral("停止固定脉冲"));
+    btnPwmPulseRefresh = new QPushButton(QStringLiteral("刷新计数"));
+    fixedPulseButtons->addWidget(btnPwmPulseStart);
+    fixedPulseButtons->addWidget(btnPwmPulseStop);
+    fixedPulseButtons->addWidget(btnPwmPulseRefresh);
+    fixedPulseButtons->addStretch();
+    fixedPulseLayout->addLayout(fixedPulseButtons, 1, 0, 1, 2);
+
+    lblPwmPulseStatus = new QLabel(QStringLiteral("已发送: --，状态: --"));
+    fixedPulseLayout->addWidget(lblPwmPulseStatus, 2, 0, 1, 2);
+    connect(btnPwmPulseStart, &QPushButton::clicked,
+            this, &MainWindow::on_btnPwmPulseStart_clicked);
+    connect(btnPwmPulseStop, &QPushButton::clicked,
+            this, &MainWindow::on_btnPwmPulseStop_clicked);
+    connect(btnPwmPulseRefresh, &QPushButton::clicked,
+            this, &MainWindow::on_btnPwmPulseRefresh_clicked);
+    pwmLayout->addWidget(grpPwmFixedPulse);
     pwmLayout->addStretch();
+    tabWidget->addTab(pagePwm, QStringLiteral("PWM 控制"));
 
-    connect(btnPwmApply, &QPushButton::clicked, this, &MainWindow::on_btnPwmApply_clicked);
-    connect(btnPwmStart, &QPushButton::clicked, this, &MainWindow::on_btnPwmStart_clicked);
-    connect(btnPwmStop, &QPushButton::clicked, this, &MainWindow::on_btnPwmStop_clicked);
-    connect(btnPwmRead, &QPushButton::clicked, this, &MainWindow::on_btnPwmRead_clicked);
-
-    tabWidget->addTab(pagePwm, "PWM 控制 (4 路)");
-
-    // ============================================================
-    // 页面 3: ADC
-    // ============================================================
+    // ADC page
     QWidget *pageAdc = new QWidget();
     QVBoxLayout *adcLayout = new QVBoxLayout(pageAdc);
-
-    QHBoxLayout *adcChLayout = new QHBoxLayout();
-    adcChLayout->addWidget(new QLabel("ADC 通道:"));
+    QHBoxLayout *adcChannelLayout = new QHBoxLayout();
+    adcChannelLayout->addWidget(new QLabel(QStringLiteral("ADC 通道:")));
     cmbAdcChannel = new QComboBox();
-    for (int i = 1; i <= kAdcChannelCount; i++) cmbAdcChannel->addItem(QString("通道 %1").arg(i));
-    adcChLayout->addWidget(cmbAdcChannel);
-    adcChLayout->addStretch();
-    adcLayout->addLayout(adcChLayout);
+    for (int i = 1; i <= kAdcChannelCount; ++i) {
+        cmbAdcChannel->addItem(channelLabel(i));
+    }
+    adcChannelLayout->addWidget(cmbAdcChannel);
+    adcChannelLayout->addStretch();
+    adcLayout->addLayout(adcChannelLayout);
 
-    QHBoxLayout *adcValLayout = new QHBoxLayout();
-    lblAdcVoltage = new QLabel("电压: -- V");
-    lblAdcVoltage->setStyleSheet("font-size: 20px; font-weight: bold; color: #0066cc;");
-    btnAdcRead = new QPushButton("读取电压");
-    adcValLayout->addWidget(lblAdcVoltage);
-    adcValLayout->addWidget(btnAdcRead);
-    adcValLayout->addStretch();
-    adcLayout->addLayout(adcValLayout);
-
+    QHBoxLayout *adcValueLayout = new QHBoxLayout();
+    lblAdcVoltage = new QLabel(QStringLiteral("电压: -- V"));
+    lblAdcVoltage->setStyleSheet(
+            QStringLiteral("font-size:20px;font-weight:bold;color:#0066cc;"));
+    btnAdcRead = new QPushButton(QStringLiteral("读取电压"));
+    adcValueLayout->addWidget(lblAdcVoltage);
+    adcValueLayout->addWidget(btnAdcRead);
+    adcValueLayout->addStretch();
+    adcLayout->addLayout(adcValueLayout);
     adcLayout->addStretch();
+    connect(btnAdcRead, &QPushButton::clicked,
+            this, &MainWindow::on_btnAdcRead_clicked);
+    tabWidget->addTab(pageAdc, QStringLiteral("ADC 采集"));
 
-    connect(btnAdcRead, &QPushButton::clicked, this, &MainWindow::on_btnAdcRead_clicked);
-
-    tabWidget->addTab(pageAdc, "ADC 采集 (6 路)");
-
-    // ============================================================
-    // 页面 4: DAC
-    // ============================================================
+    // DAC page
     QWidget *pageDac = new QWidget();
     QVBoxLayout *dacLayout = new QVBoxLayout(pageDac);
-
-    QHBoxLayout *dacChLayout = new QHBoxLayout();
-    dacChLayout->addWidget(new QLabel("DAC 通道:"));
+    QHBoxLayout *dacChannelLayout = new QHBoxLayout();
+    dacChannelLayout->addWidget(new QLabel(QStringLiteral("DAC 通道:")));
     cmbDacChannel = new QComboBox();
-    for (int i = 1; i <= kDacChannelCount; i++) cmbDacChannel->addItem(QString("通道 %1").arg(i));
-    dacChLayout->addWidget(cmbDacChannel);
-    dacChLayout->addStretch();
-    dacLayout->addLayout(dacChLayout);
+    for (int i = 1; i <= kDacChannelCount; ++i) {
+        cmbDacChannel->addItem(channelLabel(i));
+    }
+    dacChannelLayout->addWidget(cmbDacChannel);
+    dacChannelLayout->addStretch();
+    dacLayout->addLayout(dacChannelLayout);
 
-    QHBoxLayout *dacValLayout = new QHBoxLayout();
-    dacValLayout->addWidget(new QLabel(QString("输出电压权重 (0-%1):").arg(kDacWeightMax)));
+    QHBoxLayout *dacWeightLayout = new QHBoxLayout();
+    dacWeightLayout->addWidget(
+            new QLabel(QStringLiteral("输出电压权重 (0-4095):")));
     spinDacWeight = new QSpinBox();
     spinDacWeight->setRange(0, kDacWeightMax);
     spinDacWeight->setValue(0);
-    dacValLayout->addWidget(spinDacWeight);
-    lblDacVoltage = new QLabel("输出电压: 0.000 V");
-    lblDacVoltage->setStyleSheet("font-size: 16px; font-weight: bold; color: #0066cc;");
-    dacValLayout->addWidget(lblDacVoltage);
-    dacValLayout->addStretch();
-    dacLayout->addLayout(dacValLayout);
+    lblDacVoltage = new QLabel(QStringLiteral("输出电压: 0.000 V"));
+    lblDacVoltage->setStyleSheet(
+            QStringLiteral("font-size:16px;font-weight:bold;color:#0066cc;"));
+    dacWeightLayout->addWidget(spinDacWeight);
+    dacWeightLayout->addWidget(lblDacVoltage);
+    dacWeightLayout->addStretch();
+    dacLayout->addLayout(dacWeightLayout);
 
-    connect(spinDacWeight, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int val) {
-        float voltage = kDacVref * (float)val / (float)kDacWeightMax;
-        lblDacVoltage->setText(QString("输出电压: %1 V").arg(voltage, 0, 'f', 3));
+    connect(spinDacWeight,
+            static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),
+            this, [this](int value) {
+        const float voltage = kDacReferenceVoltage
+                * static_cast<float>(value)
+                / static_cast<float>(kDacWeightMax);
+        lblDacVoltage->setText(
+                QStringLiteral("输出电压: %1 V").arg(voltage, 0, 'f', 3));
     });
 
-    QHBoxLayout *dacBtnLayout = new QHBoxLayout();
-    btnDacApply = new QPushButton("应用设置");
-    btnDacStart = new QPushButton("启动");
-    btnDacStop = new QPushButton("停止");
-    btnDacRead = new QPushButton("读取当前");
-    dacBtnLayout->addWidget(btnDacApply);
-    dacBtnLayout->addWidget(btnDacStart);
-    dacBtnLayout->addWidget(btnDacStop);
-    dacBtnLayout->addWidget(btnDacRead);
-    dacBtnLayout->addStretch();
-    dacLayout->addLayout(dacBtnLayout);
+    QHBoxLayout *dacButtonsLayout = new QHBoxLayout();
+    btnDacApply = new QPushButton(QStringLiteral("应用设置"));
+    btnDacStart = new QPushButton(QStringLiteral("启动"));
+    btnDacStop = new QPushButton(QStringLiteral("停止"));
+    btnDacRead = new QPushButton(QStringLiteral("读取当前"));
+    dacButtonsLayout->addWidget(btnDacApply);
+    dacButtonsLayout->addWidget(btnDacStart);
+    dacButtonsLayout->addWidget(btnDacStop);
+    dacButtonsLayout->addWidget(btnDacRead);
+    dacButtonsLayout->addStretch();
+    dacLayout->addLayout(dacButtonsLayout);
 
     QHBoxLayout *dacInfoLayout = new QHBoxLayout();
-    lblDacReadWeight = new QLabel("当前权重: --");
-    lblDacStatus = new QLabel("状态: --");
+    lblDacReadWeight = new QLabel(QStringLiteral("当前权重: --"));
+    lblDacStatus = new QLabel(QStringLiteral("状态: --"));
     dacInfoLayout->addWidget(lblDacReadWeight);
     dacInfoLayout->addWidget(lblDacStatus);
     dacInfoLayout->addStretch();
     dacLayout->addLayout(dacInfoLayout);
-
     dacLayout->addStretch();
 
-    connect(btnDacApply, &QPushButton::clicked, this, &MainWindow::on_btnDacApply_clicked);
-    connect(btnDacStart, &QPushButton::clicked, this, &MainWindow::on_btnDacStart_clicked);
-    connect(btnDacStop, &QPushButton::clicked, this, &MainWindow::on_btnDacStop_clicked);
-    connect(btnDacRead, &QPushButton::clicked, this, &MainWindow::on_btnDacRead_clicked);
+    connect(btnDacApply, &QPushButton::clicked,
+            this, &MainWindow::on_btnDacApply_clicked);
+    connect(btnDacStart, &QPushButton::clicked,
+            this, &MainWindow::on_btnDacStart_clicked);
+    connect(btnDacStop, &QPushButton::clicked,
+            this, &MainWindow::on_btnDacStop_clicked);
+    connect(btnDacRead, &QPushButton::clicked,
+            this, &MainWindow::on_btnDacRead_clicked);
+    tabWidget->addTab(pageDac, QStringLiteral("DAC 输出"));
 
-    tabWidget->addTab(pageDac, "DAC 输出 (2 路)");
+    // PTO page
+    QWidget *pagePto = new QWidget();
+    QVBoxLayout *ptoLayout = new QVBoxLayout(pagePto);
+    QLabel *ptoHint = new QLabel(
+            QStringLiteral("PTO 为 WinUSB 库提供的 4 路脉冲输出接口。"));
+    ptoHint->setStyleSheet(QStringLiteral("color:#666;"));
+    ptoLayout->addWidget(ptoHint);
 
-    // ---- 底部：日志 ----
-    QGroupBox *grpLog = new QGroupBox("日志");
+    QGridLayout *ptoGrid = new QGridLayout();
+    ptoGrid->addWidget(new QLabel(QStringLiteral("PTO 通道:")), 0, 0);
+    cmbPtoChannel = new QComboBox();
+    for (int i = 1; i <= kPtoChannelCount; ++i) {
+        cmbPtoChannel->addItem(channelLabel(i));
+    }
+    ptoGrid->addWidget(cmbPtoChannel, 0, 1);
+
+    ptoGrid->addWidget(new QLabel(QStringLiteral("频率 (Hz):")), 1, 0);
+    spinPtoFrequency = new QSpinBox();
+    spinPtoFrequency->setRange(1, 1000000);
+    spinPtoFrequency->setValue(1000);
+    spinPtoFrequency->setSuffix(QStringLiteral(" Hz"));
+    ptoGrid->addWidget(spinPtoFrequency, 1, 1);
+
+    ptoGrid->addWidget(new QLabel(QStringLiteral("脉冲数量:")), 2, 0);
+    spinPtoPulseCount = new QSpinBox();
+    spinPtoPulseCount->setRange(1, 1000000000);
+    spinPtoPulseCount->setValue(100);
+    ptoGrid->addWidget(spinPtoPulseCount, 2, 1);
+
+    QHBoxLayout *ptoButtonsLayout = new QHBoxLayout();
+    btnPtoApplyFrequency = new QPushButton(QStringLiteral("设置频率"));
+    btnPtoStart = new QPushButton(QStringLiteral("启动"));
+    btnPtoStop = new QPushButton(QStringLiteral("停止"));
+    btnPtoRead = new QPushButton(QStringLiteral("读取状态"));
+    ptoButtonsLayout->addWidget(btnPtoApplyFrequency);
+    ptoButtonsLayout->addWidget(btnPtoStart);
+    ptoButtonsLayout->addWidget(btnPtoStop);
+    ptoButtonsLayout->addWidget(btnPtoRead);
+    ptoButtonsLayout->addStretch();
+    ptoGrid->addLayout(ptoButtonsLayout, 3, 0, 1, 2);
+    ptoLayout->addLayout(ptoGrid);
+
+    lblPtoStatus = new QLabel(QStringLiteral("状态: --"));
+    ptoLayout->addWidget(lblPtoStatus);
+    ptoLayout->addStretch();
+    connect(btnPtoApplyFrequency, &QPushButton::clicked,
+            this, &MainWindow::on_btnPtoApplyFrequency_clicked);
+    connect(btnPtoStart, &QPushButton::clicked,
+            this, &MainWindow::on_btnPtoStart_clicked);
+    connect(btnPtoStop, &QPushButton::clicked,
+            this, &MainWindow::on_btnPtoStop_clicked);
+    connect(btnPtoRead, &QPushButton::clicked,
+            this, &MainWindow::on_btnPtoRead_clicked);
+    m_ptoTabIndex = tabWidget->addTab(pagePto, QStringLiteral("PTO 输出"));
+
+    // DI frequency counter page
+    QWidget *pageDi = new QWidget();
+    QVBoxLayout *diLayout = new QVBoxLayout(pageDi);
+    QLabel *diHint = new QLabel(
+            QStringLiteral("DI 频率计数为 WinUSB 功能。可先将 PWM 输出接入 DI 通道测试。"));
+    diHint->setStyleSheet(QStringLiteral("color:#666;"));
+    diLayout->addWidget(diHint);
+
+    QHBoxLayout *diControlsLayout = new QHBoxLayout();
+    btnDiCounterStart = new QPushButton(QStringLiteral("开始计数"));
+    btnDiCounterRead = new QPushButton(QStringLiteral("读取结果"));
+    lblDiSummary = new QLabel(QStringLiteral("总计数: --，测量时长: --"));
+    diControlsLayout->addWidget(btnDiCounterStart);
+    diControlsLayout->addWidget(btnDiCounterRead);
+    diControlsLayout->addWidget(lblDiSummary);
+    diControlsLayout->addStretch();
+    diLayout->addLayout(diControlsLayout);
+
+    tblDiChannels = new QTableWidget(kDiChannelCount, 3);
+    tblDiChannels->setHorizontalHeaderLabels(
+            QStringList() << QStringLiteral("DI 通道")
+                          << QStringLiteral("上升沿计数")
+                          << QStringLiteral("估算频率"));
+    tblDiChannels->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tblDiChannels->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tblDiChannels->verticalHeader()->setVisible(false);
+    tblDiChannels->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    for (int i = 0; i < kDiChannelCount; ++i) {
+        tblDiChannels->setItem(
+                i, 0, new QTableWidgetItem(QStringLiteral("DI%1").arg(i + 1)));
+        tblDiChannels->setItem(i, 1, new QTableWidgetItem(QStringLiteral("--")));
+        tblDiChannels->setItem(i, 2, new QTableWidgetItem(QStringLiteral("--")));
+    }
+    diLayout->addWidget(tblDiChannels);
+
+    connect(btnDiCounterStart, &QPushButton::clicked,
+            this, &MainWindow::on_btnDiCounterStart_clicked);
+    connect(btnDiCounterRead, &QPushButton::clicked,
+            this, &MainWindow::on_btnDiCounterRead_clicked);
+    m_diTabIndex = tabWidget->addTab(pageDi, QStringLiteral("DI 频率计数"));
+
+    // Log area
+    QGroupBox *grpLog = new QGroupBox(QStringLiteral("日志"));
     QVBoxLayout *logLayout = new QVBoxLayout(grpLog);
-
     txtLog = new QTextEdit();
     txtLog->setReadOnly(true);
     txtLog->setMaximumHeight(150);
-    txtLog->setStyleSheet("font-family: Consolas, monospace; font-size: 11px;");
-
-    QHBoxLayout *logBtnLayout = new QHBoxLayout();
-    QPushButton *btnClearLog = new QPushButton("清空日志");
-    connect(btnClearLog, &QPushButton::clicked, this, &MainWindow::on_btnClearLog_clicked);
-    logBtnLayout->addWidget(btnClearLog);
-    logBtnLayout->addStretch();
-
+    txtLog->setStyleSheet(
+            QStringLiteral("font-family:Consolas,monospace;font-size:11px;"));
+    QHBoxLayout *logButtonsLayout = new QHBoxLayout();
+    QPushButton *btnClearLog = new QPushButton(QStringLiteral("清空日志"));
+    connect(btnClearLog, &QPushButton::clicked,
+            this, &MainWindow::on_btnClearLog_clicked);
+    logButtonsLayout->addWidget(btnClearLog);
+    logButtonsLayout->addStretch();
     logLayout->addWidget(txtLog);
-    logLayout->addLayout(logBtnLayout);
-
+    logLayout->addLayout(logButtonsLayout);
     mainLayout->addWidget(grpLog);
+
+    grpPwmFixedPulse->setEnabled(false);
 }
 
-// ============================================================
-// 连接管理
-// ============================================================
+void MainWindow::onApiVersionChanged(int index)
+{
+    QSettings settings;
+    settings.setValue(QStringLiteral("apiVersionIndex"), index);
+    if (!m_connected) {
+        logMessage(QStringLiteral("已选择 %1；连接设备时自动加载对应通信库")
+                   .arg(cmbApiVersion->currentText()));
+    }
+}
+
 void MainWindow::on_btnConnect_clicked()
 {
-    logMessage("正在连接设备...");
-    bool ok = libgpiopwn_Init();
-    if (ok) {
-        m_connected = true;
-        updateConnectionState(true);
-        logMessage("设备连接成功！");
-        updateFirmwareVersion();
-    } else {
-        logMessage("错误: 设备连接失败，请检查USB连接");
-        QMessageBox::warning(this, "连接失败", "无法连接设备，请检查:\n"
-                            "1. USB 线是否已连接\n"
-                            "2. 设备驱动是否已安装\n"
-                            "3. 设备是否已上电");
+    const GpioDriver::ApiVersion version =
+            cmbApiVersion->currentIndex() == kApiIndexHid
+            ? GpioDriver::ApiVersion::Hid
+            : GpioDriver::ApiVersion::WinUsb;
+    const QString modeName = version == GpioDriver::ApiVersion::WinUsb
+            ? QStringLiteral("WinUSB (V1.2.6+)")
+            : QStringLiteral("HID (V1.2.0)");
+
+    logMessage(QStringLiteral("正在加载 %1 通信库...").arg(modeName));
+    QString error;
+    if (!m_driver->load(version, &error)) {
+        logMessage(QStringLiteral("错误: %1").arg(error));
+        QMessageBox::critical(this, QStringLiteral("通信库加载失败"), error);
+        return;
     }
+
+    logMessage(QStringLiteral("已加载通信库: %1").arg(m_driver->libraryPath()));
+    if (!m_driver->initDevice()) {
+        logMessage(QStringLiteral("错误: 设备初始化失败"));
+        m_driver->unload();
+        QMessageBox::warning(
+                this, QStringLiteral("连接失败"),
+                QStringLiteral("无法初始化设备。请检查 USB 连接、驱动和供电，"
+                               "并确认所选 HID/WinUSB 通信方式与设备匹配。"));
+        return;
+    }
+
+    m_connected = true;
+    updateConnectionState(true);
+    updateFirmwareVersion();
+
+    if (version == GpioDriver::ApiVersion::WinUsb
+            && !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral(
+                "警告: 已加载的 WinUSB 库不包含完整扩展接口，"
+                "Ping、固定脉冲、PTO 和 DI 频率计数已禁用"));
+    }
+
+    updateOutputChannelsDisplay(m_driver->readOutputLevels());
+    refreshInputLevels(false);
+    inputPollTimer->start();
+    logMessage(QStringLiteral("设备连接成功"));
 }
 
 void MainWindow::on_btnDisconnect_clicked()
 {
-    if (m_connected) {
-        inputPollTimer->stop();
-        libgpiopwn_Deinit();
-        m_connected = false;
-        updateConnectionState(false);
-        logMessage("设备已断开");
+    if (!m_connected) {
+        return;
     }
+    if (m_doSpeedTestRunning) {
+        stopDoSpeedTest(false);
+    }
+    inputPollTimer->stop();
+    fixedPulseTimer->stop();
+    m_driver->deinitDevice();
+    m_driver->unload();
+    m_connected = false;
+    updateConnectionState(false);
+    logMessage(QStringLiteral("设备已断开"));
+}
+
+void MainWindow::on_btnPing_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("Ping 仅支持 WinUSB 通信库"));
+        return;
+    }
+    m_driver->ping();
+    logMessage(QStringLiteral("已发送 Ping 心跳检测"));
 }
 
 void MainWindow::updateConnectionState(bool connected)
 {
+    btnConnect->setEnabled(!connected);
+    btnDisconnect->setEnabled(connected);
+    cmbApiVersion->setEnabled(!connected);
+
     if (connected) {
-        lblStatus->setText("已连接");
-        lblStatus->setStyleSheet("color: green; font-weight: bold;");
-        btnConnect->setEnabled(false);
-        btnDisconnect->setEnabled(true);
+        lblStatus->setText(QStringLiteral("已连接"));
+        lblStatus->setStyleSheet(
+                QStringLiteral("color:#008000;font-weight:bold;"));
     } else {
-        lblStatus->setText("未连接");
-        lblStatus->setStyleSheet("color: red; font-weight: bold;");
-        btnConnect->setEnabled(true);
-        btnDisconnect->setEnabled(false);
-        lblFirmware->setText("固件版本: --");
-        // 重置所有显示
-        for (int i = 0; i < kGpioChannelCount; i++) {
-            lblInputChannels[i]->setText(QString("IN%1: --").arg(i + 1));
+        lblStatus->setText(QStringLiteral("未连接"));
+        lblStatus->setStyleSheet(
+                QStringLiteral("color:#cc0000;font-weight:bold;"));
+        lblFirmware->setText(QStringLiteral("固件版本: --"));
+        {
+            QSignalBlocker blocker(btnDoSpeedTest);
+            btnDoSpeedTest->setChecked(false);
+        }
+        btnDoSpeedTest->setText(QStringLiteral("开始测试"));
+        cmbDoSpeedChannel->setEnabled(true);
+        spinDoSpeedDuration->setEnabled(true);
+        lblDoSpeedResult->setText(
+                QStringLiteral("成功翻转: --，完整周期: --"));
+        for (int i = 0; i < kGpioChannelCount; ++i) {
+            lblInputChannels[i]->setText(QStringLiteral("IN%1: --").arg(i + 1));
             lblInputChannels[i]->setStyleSheet(
-                "background-color: #444; color: white; padding: 4px; "
-                "border-radius: 4px; font-weight: bold;");
+                    QStringLiteral("background-color:#444;color:#fff;padding:5px;"
+                                   "border-radius:4px;font-weight:bold;"));
             chkOutputChannels[i]->setChecked(false);
         }
+        lblPtoStatus->setText(QStringLiteral("状态: --"));
+        lblDiSummary->setText(QStringLiteral("总计数: --，测量时长: --"));
+    }
+    updateApiCapabilities();
+}
+
+void MainWindow::updateApiCapabilities()
+{
+    const bool extended =
+            m_connected && m_driver->isLoaded() && m_driver->supportsExtendedApi();
+    btnPing->setEnabled(extended);
+    grpPwmFixedPulse->setEnabled(extended);
+    if (m_ptoTabIndex >= 0) {
+        tabWidget->setTabEnabled(m_ptoTabIndex, extended);
+    }
+    if (m_diTabIndex >= 0) {
+        tabWidget->setTabEnabled(m_diTabIndex, extended);
+    }
+    if (!extended && tabWidget->currentIndex() != 0
+            && (tabWidget->currentIndex() == m_ptoTabIndex
+                || tabWidget->currentIndex() == m_diTabIndex)) {
+        tabWidget->setCurrentIndex(0);
     }
 }
 
 void MainWindow::updateFirmwareVersion()
 {
-    if (!m_connected) return;
-    // 旧版固件: 版本号只有 1 个字节, 正常为 0x6E
-    uint8_t ver = libgpiopwn_GetFirmwareVersion();
-    QString verText = QString("0x%1 (%2)")
-            .arg(QString::number(ver, 16).toUpper().rightJustified(2, QChar('0')))
-            .arg((uint)ver);
-    lblFirmware->setText(QString("固件版本: %1").arg(verText));
-    logMessage(QString("固件版本: %1").arg(verText));
+    if (!m_connected) {
+        return;
+    }
+    QString versionText;
+    if (!m_driver->firmwareVersionText(&versionText)) {
+        lblFirmware->setText(QStringLiteral("固件版本: 读取失败"));
+        logMessage(
+                QStringLiteral("固件版本读取失败（通信库返回 0），"
+                               "请确认设备已响应且通信方式选择正确"));
+        return;
+    }
+    lblFirmware->setText(QStringLiteral("固件版本: %1").arg(versionText));
+    logMessage(QStringLiteral("固件版本: %1").arg(versionText));
 }
 
-// ============================================================
-// GPIO 输入
-// ============================================================
+void MainWindow::updateInputChannelsDisplay(quint16 value)
+{
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        const bool high = ((value >> i) & 1) != 0;
+        lblInputChannels[i]->setText(
+                QStringLiteral("IN%1: %2").arg(i + 1)
+                .arg(high ? QStringLiteral("高") : QStringLiteral("低")));
+        lblInputChannels[i]->setStyleSheet(
+                high
+                ? QStringLiteral("background-color:#00aa00;color:#fff;padding:5px;"
+                                 "border-radius:4px;font-weight:bold;")
+                : QStringLiteral("background-color:#333;color:#aaa;padding:5px;"
+                                 "border-radius:4px;font-weight:bold;"));
+    }
+}
+
+void MainWindow::updateOutputChannelsDisplay(quint16 value)
+{
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        chkOutputChannels[i]->setChecked(((value >> i) & 1) != 0);
+    }
+}
+
+void MainWindow::refreshInputLevels(bool writeLog)
+{
+    if (!m_connected) {
+        return;
+    }
+    const quint16 value = m_driver->readInputLevels();
+    updateInputChannelsDisplay(value);
+    if (writeLog) {
+        logMessage(QStringLiteral("输入已刷新: 0x%1")
+                   .arg(value, 4, 16, QLatin1Char('0')));
+    }
+}
+
 void MainWindow::on_btnRefreshInput_clicked()
 {
     if (!m_connected) {
-        logMessage("请先连接设备");
+        logMessage(QStringLiteral("请先连接设备"));
         return;
     }
-    uint16_t val = libgpiopwn_GPIO_GetAllInputChannelsLevel();
-    updateInputChannelsDisplay(val);
-    logMessage(QString("输入已刷新: 0x%1").arg(val, 4, 16, QChar('0')));
+    refreshInputLevels(true);
 }
 
 void MainWindow::on_inputPollTimer()
 {
     if (!m_connected) {
         inputPollTimer->stop();
-        chkAutoPoll->setChecked(false);
         return;
     }
-    uint16_t val = libgpiopwn_GPIO_GetAllInputChannelsLevel();
-    updateInputChannelsDisplay(val);
+    refreshInputLevels(false);
 }
 
-void MainWindow::updateInputChannelsDisplay(uint16_t value)
+void MainWindow::onOutputChannelToggle(int channelIndex)
 {
-    for (int i = 0; i < kGpioChannelCount; i++) {
-        bool high = (value >> i) & 1;
-        QString text = QString("IN%1: %2").arg(i + 1).arg(high ? "高" : "低");
-        lblInputChannels[i]->setText(text);
-        if (high) {
-            lblInputChannels[i]->setStyleSheet(
-                "background-color: #00aa00; color: white; padding: 4px; "
-                "border-radius: 4px; font-weight: bold;");
+    if (!m_connected) {
+        chkOutputChannels[channelIndex]->setChecked(
+                !chkOutputChannels[channelIndex]->isChecked());
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const bool level = chkOutputChannels[channelIndex]->isChecked();
+    m_driver->setOutputChannel(static_cast<quint8>(channelIndex + 1), level);
+    logMessage(QStringLiteral("输出通道%1 -> %2")
+               .arg(channelIndex + 1)
+               .arg(level ? QStringLiteral("高电平")
+                          : QStringLiteral("低电平")));
+}
+
+void MainWindow::onDoSpeedTestToggled(bool checked)
+{
+    if (!checked) {
+        if (m_doSpeedTestRunning) {
+            stopDoSpeedTest(false);
         } else {
-            lblInputChannels[i]->setStyleSheet(
-                "background-color: #333; color: #aaa; padding: 4px; "
-                "border-radius: 4px; font-weight: bold;");
+            btnDoSpeedTest->setText(QStringLiteral("开始测试"));
         }
+        return;
+    }
+
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        QSignalBlocker blocker(btnDoSpeedTest);
+        btnDoSpeedTest->setChecked(false);
+        btnDoSpeedTest->setText(QStringLiteral("开始测试"));
+        return;
+    }
+
+    m_doSpeedTestChannel = cmbDoSpeedChannel->currentIndex() + 1;
+    m_doSpeedTestFlips = 0;
+    m_doSpeedTestCycles = 0;
+    m_doSpeedTestHighSeen = false;
+
+    // Start from a known low level. The output is forced low again when the
+    // test finishes, including manual stop or disconnect.
+    m_driver->setTransferTimeout(500);
+    m_driver->setOutputChannel(
+            static_cast<quint8>(m_doSpeedTestChannel), false);
+    quint16 levels = m_driver->readOutputLevels();
+    const quint16 bit =
+            static_cast<quint16>(1u << (m_doSpeedTestChannel - 1));
+    m_doSpeedTestLevel = (levels & bit) != 0;
+    updateOutputChannelsDisplay(levels);
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    m_doSpeedTestEndMs =
+            now + static_cast<qint64>(spinDoSpeedDuration->value());
+    m_doSpeedTestLastUiMs = now;
+    m_doSpeedTestRunning = true;
+
+    inputPollTimer->stop();
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        chkOutputChannels[i]->setEnabled(false);
+    }
+    btnAllOutputHigh->setEnabled(false);
+    btnAllOutputLow->setEnabled(false);
+    btnApplyOutputs->setEnabled(false);
+    cmbDoSpeedChannel->setEnabled(false);
+    spinDoSpeedDuration->setEnabled(false);
+    btnDoSpeedTest->setText(QStringLiteral("停止测试"));
+    updateDoSpeedTestResult(false);
+    logMessage(QStringLiteral("DO%1 开关速度测试开始，时长=%2 ms")
+               .arg(m_doSpeedTestChannel)
+               .arg(spinDoSpeedDuration->value()));
+    QTimer::singleShot(0, this, [this]() {
+        runDoSpeedTestSlice();
+    });
+}
+
+void MainWindow::runDoSpeedTestSlice()
+{
+    if (!m_doSpeedTestRunning) {
+        return;
+    }
+    if (!m_connected) {
+        stopDoSpeedTest(false);
+        return;
+    }
+
+    const quint16 bit =
+            static_cast<quint16>(1u << (m_doSpeedTestChannel - 1));
+    const qint64 sliceEndMs = QDateTime::currentMSecsSinceEpoch() + 25;
+
+    while (m_doSpeedTestRunning) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now >= m_doSpeedTestEndMs) {
+            stopDoSpeedTest(true);
+            return;
+        }
+
+        const bool targetLevel = !m_doSpeedTestLevel;
+        m_driver->setOutputChannel(
+                static_cast<quint8>(m_doSpeedTestChannel), targetLevel);
+        const quint16 levels = m_driver->readOutputLevels();
+        const bool actualLevel = (levels & bit) != 0;
+
+        // Count only transitions verified by readback.
+        if (actualLevel != m_doSpeedTestLevel) {
+            m_doSpeedTestLevel = actualLevel;
+            ++m_doSpeedTestFlips;
+            if (actualLevel) {
+                m_doSpeedTestHighSeen = true;
+            } else if (m_doSpeedTestHighSeen) {
+                ++m_doSpeedTestCycles;
+                m_doSpeedTestHighSeen = false;
+            }
+        }
+
+        if (now - m_doSpeedTestLastUiMs >= 100) {
+            updateDoSpeedTestResult(false);
+            updateOutputChannelsDisplay(levels);
+            m_doSpeedTestLastUiMs = now;
+        }
+
+        if (now >= sliceEndMs) {
+            break;
+        }
+    }
+
+    if (m_doSpeedTestRunning) {
+        QTimer::singleShot(0, this, [this]() {
+            runDoSpeedTestSlice();
+        });
     }
 }
 
-// ============================================================
-// GPIO 输出
-// ============================================================
-void MainWindow::onOutputChannelToggle(int channel)
+void MainWindow::stopDoSpeedTest(bool completed)
 {
-    Q_UNUSED(channel);
-    // 单击单个 checkbox 时立即应用该通道
-    if (!m_connected) return;
-    bool level = chkOutputChannels[channel]->isChecked();
-    libgpiopwn_GPIO_SetOutputChannelLevel(channel + 1, level);
-    logMessage(QString("输出通道%1 -> %2").arg(channel + 1).arg(level ? "高电平" : "低电平"));
+    if (!m_doSpeedTestRunning && !btnDoSpeedTest->isChecked()
+            && btnDoSpeedTest->text() == QStringLiteral("开始测试")) {
+        return;
+    }
+
+    m_doSpeedTestRunning = false;
+    if (m_connected) {
+        m_driver->setOutputChannel(
+                static_cast<quint8>(m_doSpeedTestChannel), false);
+        updateOutputChannelsDisplay(m_driver->readOutputLevels());
+        m_driver->setTransferTimeout(2000);
+        inputPollTimer->start();
+    }
+
+    updateDoSpeedTestResult(true);
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        chkOutputChannels[i]->setEnabled(true);
+    }
+    btnAllOutputHigh->setEnabled(true);
+    btnAllOutputLow->setEnabled(true);
+    btnApplyOutputs->setEnabled(true);
+    cmbDoSpeedChannel->setEnabled(true);
+    spinDoSpeedDuration->setEnabled(true);
+    {
+        QSignalBlocker blocker(btnDoSpeedTest);
+        btnDoSpeedTest->setChecked(false);
+    }
+    btnDoSpeedTest->setText(QStringLiteral("开始测试"));
+    logMessage(
+            QStringLiteral("DO%1 开关测试%2：成功翻转 %3 次，完整周期 %4 次")
+            .arg(m_doSpeedTestChannel)
+            .arg(completed ? QStringLiteral("完成") : QStringLiteral("已停止"))
+            .arg(m_doSpeedTestFlips)
+            .arg(m_doSpeedTestCycles));
+}
+
+void MainWindow::updateDoSpeedTestResult(bool finished)
+{
+    if (finished) {
+        lblDoSpeedResult->setText(
+                QStringLiteral("测试结果: 成功翻转 %1 次，完整周期 %2 次")
+                .arg(m_doSpeedTestFlips)
+                .arg(m_doSpeedTestCycles));
+        return;
+    }
+
+    const qint64 remainingMs = qMax<qint64>(
+            0, m_doSpeedTestEndMs - QDateTime::currentMSecsSinceEpoch());
+    lblDoSpeedResult->setText(
+            QStringLiteral("成功翻转: %1，完整周期: %2，剩余: %3 ms")
+            .arg(m_doSpeedTestFlips)
+            .arg(m_doSpeedTestCycles)
+            .arg(remainingMs));
 }
 
 void MainWindow::on_btnAllOutputHigh_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    // 旧版 API 没有 libgpiopwn_GPIO_SetAllOutputChannelsLevel()，这里逐通道设置
-    for (int i = 0; i < kGpioChannelCount; i++) {
-        chkOutputChannels[i]->setChecked(true);
-        libgpiopwn_GPIO_SetOutputChannelLevel((uint8_t)(i + 1), true);
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
     }
-    logMessage("所有输出通道置为高电平");
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        chkOutputChannels[i]->setChecked(true);
+    }
+    const bool bulk = m_driver->supportsBulkOutput();
+    m_driver->setAllOutputChannels(0xFFFF, true);
+    logMessage(bulk
+               ? QStringLiteral("所有输出通道已通过批量接口置高")
+               : QStringLiteral("所有输出通道已逐通道置高"));
 }
 
 void MainWindow::on_btnAllOutputLow_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    // 旧版 API 没有 libgpiopwn_GPIO_SetAllOutputChannelsLevel()，这里逐通道设置
-    for (int i = 0; i < kGpioChannelCount; i++) {
-        chkOutputChannels[i]->setChecked(false);
-        libgpiopwn_GPIO_SetOutputChannelLevel((uint8_t)(i + 1), false);
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
     }
-    logMessage("所有输出通道置为低电平");
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        chkOutputChannels[i]->setChecked(false);
+    }
+    const bool bulk = m_driver->supportsBulkOutput();
+    m_driver->setAllOutputChannels(0xFFFF, false);
+    logMessage(bulk
+               ? QStringLiteral("所有输出通道已通过批量接口置低")
+               : QStringLiteral("所有输出通道已逐通道置低"));
 }
 
 void MainWindow::on_btnApplyOutputs_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint16_t bitfield = 0;
-    // 旧版 API 只能逐通道设置，这里按勾选状态依次下发
-    for (int i = 0; i < kGpioChannelCount; i++) {
-        bool level = chkOutputChannels[i]->isChecked();
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    quint16 bitfield = 0;
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        const bool level = chkOutputChannels[i]->isChecked();
         if (level) {
-            bitfield |= (uint16_t)(1 << i);
+            bitfield |= static_cast<quint16>(1u << i);
         }
-        libgpiopwn_GPIO_SetOutputChannelLevel((uint8_t)(i + 1), level);
+        m_driver->setOutputChannel(static_cast<quint8>(i + 1), level);
     }
-    logMessage(QString("批量输出已应用: bitfield=0x%1").arg(bitfield, 4, 16, QChar('0')));
+    logMessage(QStringLiteral("输出状态已应用: 0x%1")
+               .arg(bitfield, 4, 16, QLatin1Char('0')));
 }
 
-void MainWindow::updateOutputChannelsDisplay(uint16_t value)
-{
-    for (int i = 0; i < kGpioChannelCount; i++) {
-        chkOutputChannels[i]->setChecked((value >> i) & 1);
-    }
-}
-
-// ============================================================
-// PWM
-// ============================================================
 void MainWindow::on_btnPwmApply_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbPwmChannel->currentIndex() + 1;
-    uint32_t freq = spinPwmFrequency->value();
-    uint8_t duty = spinPwmDuty->value();
-    uint16_t steps = spinPwmOntimeSteps->value();
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPwmChannel->currentIndex() + 1);
+    const quint32 frequency =
+            static_cast<quint32>(spinPwmFrequency->value());
+    const quint8 duty = static_cast<quint8>(spinPwmDuty->value());
+    const quint16 steps = static_cast<quint16>(spinPwmOntimeSteps->value());
 
-    libgpiopwn_PWN_SetChannelFrequency(ch, freq);
-    libgpiopwn_PWN_SetChannelDutyRatio(ch, duty);
-    if (steps > 0) libgpiopwn_PWN_SetChannelOntimeSteps(ch, steps);
-
-    logMessage(QString("PWM 通道%1: 频率=%2Hz, 占空比=%3/%4, 步长=%5")
-               .arg(ch).arg(freq).arg(duty).arg(kPwmDutyMax).arg(steps));
+    m_driver->setPwmFrequency(channel, frequency);
+    m_driver->setPwmDutyRatio(channel, duty);
+    if (steps > 0) {
+        m_driver->setPwmOnTimeSteps(channel, steps);
+    }
+    logMessage(QStringLiteral(
+            "PWM 通道%1: 频率=%2 Hz，占空比=%3%，OnTime 步长=%4")
+            .arg(channel).arg(frequency).arg(duty).arg(steps));
 }
 
 void MainWindow::on_btnPwmStart_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbPwmChannel->currentIndex() + 1;
-    libgpiopwn_PWN_EndisChannel(ch, false);  // false = 不结束 = 启动
-    logMessage(QString("PWM 通道%1 已启动").arg(ch));
-    lblPwmStatus->setText(QString("状态: 通道%1 运行中").arg(ch));
-    lblPwmStatus->setStyleSheet("color: green; font-weight: bold;");
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPwmChannel->currentIndex() + 1);
+    m_driver->setPwmEnabled(channel, true);
+    lblPwmStatus->setText(
+            QStringLiteral("状态: 通道%1 运行中").arg(channel));
+    lblPwmStatus->setStyleSheet(
+            QStringLiteral("color:#008000;font-weight:bold;"));
+    logMessage(QStringLiteral("PWM 通道%1 已启动").arg(channel));
 }
 
 void MainWindow::on_btnPwmStop_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbPwmChannel->currentIndex() + 1;
-    libgpiopwn_PWN_EndisChannel(ch, true);   // true = 结束 = 停止
-    logMessage(QString("PWM 通道%1 已停止").arg(ch));
-    lblPwmStatus->setText(QString("状态: 通道%1 已停止").arg(ch));
-    lblPwmStatus->setStyleSheet("color: red; font-weight: bold;");
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPwmChannel->currentIndex() + 1);
+    m_driver->setPwmEnabled(channel, false);
+    lblPwmStatus->setText(
+            QStringLiteral("状态: 通道%1 已停止").arg(channel));
+    lblPwmStatus->setStyleSheet(
+            QStringLiteral("color:#cc0000;font-weight:bold;"));
+    logMessage(QStringLiteral("PWM 通道%1 已停止").arg(channel));
 }
 
 void MainWindow::on_btnPwmRead_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbPwmChannel->currentIndex() + 1;
-    uint32_t freq = libgpiopwn_PWN_GetChannelFrequency(ch);
-    uint8_t duty = libgpiopwn_PWN_GetChannelDutyRatio(ch);
-    uint16_t steps = libgpiopwn_PWN_GetChannelOntimeSteps(ch);
-    uint8_t endis = libgpiopwn_PWN_GetAllChannelsEndis();
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPwmChannel->currentIndex() + 1);
+    const quint32 frequency = m_driver->pwmFrequency(channel);
+    const quint8 duty = m_driver->pwmDutyRatio(channel);
+    const quint16 steps = m_driver->pwmOnTimeSteps(channel);
+    const quint8 enableMask = m_driver->pwmEnableMask();
+    const bool running = m_driver->pwmChannelEnabled(enableMask, channel);
 
-    lblPwmReadFreq->setText(QString("当前频率: %1 Hz").arg(freq));
-    lblPwmReadDuty->setText(QString("当前占空比: %1/%2 (%3%)")
-                            .arg(duty).arg(kPwmDutyMax).arg(duty));
-
-    bool running = !(endis & (1 << (ch - 1)));
-    lblPwmStatus->setText(QString("状态: %1").arg(running ? "运行中" : "已停止"));
-    lblPwmStatus->setStyleSheet(running ? "color: green; font-weight: bold;" : "color: red; font-weight: bold;");
-
-    logMessage(QString("PWM 通道%1 读取: 频率=%2Hz, 占空比=%3/%4, 步长=%5")
-               .arg(ch).arg(freq).arg(duty).arg(kPwmDutyMax).arg(steps));
+    lblPwmReadFreq->setText(
+            QStringLiteral("当前频率: %1 Hz").arg(frequency));
+    lblPwmReadDuty->setText(
+            QStringLiteral("当前占空比: %1%").arg(duty));
+    lblPwmStatus->setText(
+            QStringLiteral("状态: %1")
+            .arg(running ? QStringLiteral("运行中")
+                         : QStringLiteral("已停止")));
+    lblPwmStatus->setStyleSheet(
+            running
+            ? QStringLiteral("color:#008000;font-weight:bold;")
+            : QStringLiteral("color:#cc0000;font-weight:bold;"));
+    logMessage(QStringLiteral(
+            "PWM 通道%1 读取: 频率=%2 Hz，占空比=%3%，步长=%4")
+            .arg(channel).arg(frequency).arg(duty).arg(steps));
 }
 
-// ============================================================
-// ADC
-// ============================================================
+void MainWindow::on_btnPwmPulseStart_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("固定脉冲输出仅支持 WinUSB 通信库"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPwmChannel->currentIndex() + 1);
+    const quint32 count =
+            static_cast<quint32>(spinPwmPulseCount->value());
+    if (!m_driver->startFixedPulse(channel, count)) {
+        logMessage(QStringLiteral("固定脉冲启动失败"));
+        lblPwmPulseStatus->setText(QStringLiteral("启动失败"));
+        return;
+    }
+    m_fixedPulseChannel = channel;
+    fixedPulseTimer->start();
+    lblPwmPulseStatus->setText(
+            QStringLiteral("已发送: 0/%1，状态: 运行中").arg(count));
+    logMessage(QStringLiteral("PWM 通道%1 启动固定脉冲，数量=%2")
+               .arg(channel).arg(count));
+}
+
+void MainWindow::on_btnPwmPulseStop_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("固定脉冲输出仅支持 WinUSB 通信库"));
+        return;
+    }
+    fixedPulseTimer->stop();
+    const bool ok = m_driver->stopFixedPulse(
+            static_cast<quint8>(m_fixedPulseChannel));
+    logMessage(ok
+               ? QStringLiteral("PWM 通道%1 固定脉冲已停止")
+                 .arg(m_fixedPulseChannel)
+               : QStringLiteral("停止固定脉冲返回失败"));
+    refreshFixedPulseStatus(static_cast<quint8>(m_fixedPulseChannel));
+}
+
+void MainWindow::on_btnPwmPulseRefresh_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("固定脉冲输出仅支持 WinUSB 通信库"));
+        return;
+    }
+    refreshFixedPulseStatus(
+            static_cast<quint8>(cmbPwmChannel->currentIndex() + 1));
+}
+
+void MainWindow::on_fixedPulseTimer()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        fixedPulseTimer->stop();
+        return;
+    }
+    const quint8 channel = static_cast<quint8>(m_fixedPulseChannel);
+    const quint32 sent = m_driver->sentPulseCount(channel);
+    const bool complete = m_driver->isFixedPulseComplete(channel);
+    lblPwmPulseStatus->setText(
+            QStringLiteral("已发送: %1，状态: %2")
+            .arg(sent)
+            .arg(complete ? QStringLiteral("已完成")
+                          : QStringLiteral("运行中")));
+    if (complete) {
+        fixedPulseTimer->stop();
+        logMessage(QStringLiteral("PWM 通道%1 固定脉冲发送完成，共 %2 个")
+                   .arg(channel).arg(sent));
+    }
+}
+
+void MainWindow::refreshFixedPulseStatus(quint8 channelOrder)
+{
+    const quint32 sent = m_driver->sentPulseCount(channelOrder);
+    const bool complete = m_driver->isFixedPulseComplete(channelOrder);
+    lblPwmPulseStatus->setText(
+            QStringLiteral("通道%1 已发送: %2，状态: %3")
+            .arg(channelOrder)
+            .arg(sent)
+            .arg(complete ? QStringLiteral("已完成")
+                          : QStringLiteral("未完成/已停止")));
+}
+
 void MainWindow::on_btnAdcRead_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbAdcChannel->currentIndex() + 1;
-    float voltage = libgpiopwn_ADC_GetChannelVoltage(ch);
-    lblAdcVoltage->setText(QString("电压: %1 V").arg(voltage, 0, 'f', 3));
-    logMessage(QString("ADC 通道%1 电压: %2 V").arg(ch).arg(voltage, 0, 'f', 3));
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbAdcChannel->currentIndex() + 1);
+    const float voltage = m_driver->adcVoltage(channel);
+    lblAdcVoltage->setText(
+            QStringLiteral("电压: %1 V").arg(voltage, 0, 'f', 3));
+    logMessage(QStringLiteral("ADC 通道%1 电压: %2 V")
+               .arg(channel).arg(voltage, 0, 'f', 3));
 }
 
-// ============================================================
-// DAC
-// ============================================================
 void MainWindow::on_btnDacApply_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbDacChannel->currentIndex() + 1;
-    uint16_t weight = spinDacWeight->value();
-    float voltage = kDacVref * (float)weight / (float)kDacWeightMax;
-    libgpiopwn_DAC_SetChannelOutputVoltageWeight(ch, weight);
-    logMessage(QString("DAC 通道%1: 输出电压权重=%2 (%3 V)")
-               .arg(ch).arg(weight).arg(voltage, 0, 'f', 3));
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbDacChannel->currentIndex() + 1);
+    const quint16 weight = static_cast<quint16>(spinDacWeight->value());
+    const float voltage = kDacReferenceVoltage
+            * static_cast<float>(weight)
+            / static_cast<float>(kDacWeightMax);
+    m_driver->setDacWeight(channel, weight);
+    logMessage(QStringLiteral("DAC 通道%1: 权重=%2，电压=%3 V")
+               .arg(channel).arg(weight).arg(voltage, 0, 'f', 3));
 }
 
 void MainWindow::on_btnDacStart_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbDacChannel->currentIndex() + 1;
-    libgpiopwn_DAC_EndisChannel(ch, false);  // false = 不结束 = 启动
-    logMessage(QString("DAC 通道%1 已启动").arg(ch));
-    lblDacStatus->setText(QString("状态: 通道%1 运行中").arg(ch));
-    lblDacStatus->setStyleSheet("color: green; font-weight: bold;");
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbDacChannel->currentIndex() + 1);
+    m_driver->setDacEnabled(channel, true);
+    lblDacStatus->setText(
+            QStringLiteral("状态: 通道%1 运行中").arg(channel));
+    lblDacStatus->setStyleSheet(
+            QStringLiteral("color:#008000;font-weight:bold;"));
+    logMessage(QStringLiteral("DAC 通道%1 已启动").arg(channel));
 }
 
 void MainWindow::on_btnDacStop_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbDacChannel->currentIndex() + 1;
-    libgpiopwn_DAC_EndisChannel(ch, true);   // true = 结束 = 停止
-    logMessage(QString("DAC 通道%1 已停止").arg(ch));
-    lblDacStatus->setText(QString("状态: 通道%1 已停止").arg(ch));
-    lblDacStatus->setStyleSheet("color: red; font-weight: bold;");
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbDacChannel->currentIndex() + 1);
+    m_driver->setDacEnabled(channel, false);
+    lblDacStatus->setText(
+            QStringLiteral("状态: 通道%1 已停止").arg(channel));
+    lblDacStatus->setStyleSheet(
+            QStringLiteral("color:#cc0000;font-weight:bold;"));
+    logMessage(QStringLiteral("DAC 通道%1 已停止").arg(channel));
 }
 
 void MainWindow::on_btnDacRead_clicked()
 {
-    if (!m_connected) { logMessage("请先连接设备"); return; }
-    uint8_t ch = cmbDacChannel->currentIndex() + 1;
-    uint16_t weight = libgpiopwn_DAC_GetChannelOutputVoltageWeight(ch);
-    uint8_t endis = libgpiopwn_DAC_GetAllChannelsEndis();
-    float voltage = kDacVref * (float)weight / (float)kDacWeightMax;
-    lblDacReadWeight->setText(QString("当前权重: %1 (%2 V)")
-                              .arg(weight).arg(voltage, 0, 'f', 3));
+    if (!m_connected) {
+        logMessage(QStringLiteral("请先连接设备"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbDacChannel->currentIndex() + 1);
+    const quint16 weight = m_driver->dacWeight(channel);
+    const quint8 enableMask = m_driver->dacEnableMask();
+    const bool running = m_driver->dacChannelEnabled(enableMask, channel);
+    const float voltage = kDacReferenceVoltage
+            * static_cast<float>(weight)
+            / static_cast<float>(kDacWeightMax);
 
-    bool running = !(endis & (1 << (ch - 1)));
-    lblDacStatus->setText(QString("状态: %1").arg(running ? "运行中" : "已停止"));
-    lblDacStatus->setStyleSheet(running ? "color: green; font-weight: bold;" : "color: red; font-weight: bold;");
-
-    logMessage(QString("DAC 通道%1 读取: 权重=%2, 电压=%3 V")
-               .arg(ch).arg(weight).arg(voltage, 0, 'f', 3));
+    lblDacReadWeight->setText(
+            QStringLiteral("当前权重: %1 (%2 V)")
+            .arg(weight).arg(voltage, 0, 'f', 3));
+    lblDacStatus->setText(
+            QStringLiteral("状态: %1")
+            .arg(running ? QStringLiteral("运行中")
+                         : QStringLiteral("已停止")));
+    lblDacStatus->setStyleSheet(
+            running
+            ? QStringLiteral("color:#008000;font-weight:bold;")
+            : QStringLiteral("color:#cc0000;font-weight:bold;"));
+    logMessage(QStringLiteral("DAC 通道%1 读取: 权重=%2，电压=%3 V")
+               .arg(channel).arg(weight).arg(voltage, 0, 'f', 3));
 }
 
-// ============================================================
-// 日志
-// ============================================================
-void MainWindow::logMessage(const QString &msg)
+void MainWindow::on_btnPtoApplyFrequency_clicked()
 {
-    QString timestamp = QDateTime::currentDateTime().toString("hh:mm:ss.zzz");
-    txtLog->append(QString("[%1] %2").arg(timestamp, msg));
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("PTO 仅支持 WinUSB 通信库"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPtoChannel->currentIndex() + 1);
+    const quint32 frequency =
+            static_cast<quint32>(spinPtoFrequency->value());
+    const bool ok = m_driver->setPtoFrequency(channel, frequency);
+    logMessage(ok
+               ? QStringLiteral("PTO 通道%1 频率已设为 %2 Hz")
+                 .arg(channel).arg(frequency)
+               : QStringLiteral("PTO 频率设置失败"));
+}
+
+void MainWindow::on_btnPtoStart_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("PTO 仅支持 WinUSB 通信库"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPtoChannel->currentIndex() + 1);
+    const quint32 frequency =
+            static_cast<quint32>(spinPtoFrequency->value());
+    const quint32 pulseCount =
+            static_cast<quint32>(spinPtoPulseCount->value());
+    if (!m_driver->setPtoFrequency(channel, frequency)) {
+        logMessage(QStringLiteral("PTO 频率设置失败，未启动"));
+        lblPtoStatus->setText(QStringLiteral("状态: 频率设置失败"));
+        return;
+    }
+    if (!m_driver->ptoStartStop(channel, true, pulseCount)) {
+        logMessage(QStringLiteral("PTO 通道%1 启动失败").arg(channel));
+        lblPtoStatus->setText(QStringLiteral("状态: 启动失败"));
+        return;
+    }
+    lblPtoStatus->setText(
+            QStringLiteral("状态: 通道%1 运行中，频率=%2 Hz，脉冲=%3")
+            .arg(channel).arg(frequency).arg(pulseCount));
+    lblPtoStatus->setStyleSheet(
+            QStringLiteral("color:#008000;font-weight:bold;"));
+    logMessage(QStringLiteral("PTO 通道%1 已启动: %2 Hz，%3 个脉冲")
+               .arg(channel).arg(frequency).arg(pulseCount));
+}
+
+void MainWindow::on_btnPtoStop_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("PTO 仅支持 WinUSB 通信库"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPtoChannel->currentIndex() + 1);
+    const bool ok = m_driver->ptoStartStop(channel, false, 0);
+    lblPtoStatus->setText(
+            ok ? QStringLiteral("状态: 通道%1 已停止").arg(channel)
+               : QStringLiteral("状态: 停止失败"));
+    lblPtoStatus->setStyleSheet(
+            ok ? QStringLiteral("color:#cc0000;font-weight:bold;")
+               : QString());
+    logMessage(ok
+               ? QStringLiteral("PTO 通道%1 已停止").arg(channel)
+               : QStringLiteral("PTO 通道%1 停止失败").arg(channel));
+}
+
+void MainWindow::on_btnPtoRead_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("PTO 仅支持 WinUSB 通信库"));
+        return;
+    }
+    const quint8 channel =
+            static_cast<quint8>(cmbPtoChannel->currentIndex() + 1);
+    const quint32 frequency = m_driver->ptoFrequency(channel);
+    const quint8 statusMask = m_driver->ptoStatusMask();
+    const bool running = m_driver->ptoChannelRunning(statusMask, channel);
+    lblPtoStatus->setText(
+            QStringLiteral("通道%1: 频率=%2 Hz，状态=%3")
+            .arg(channel).arg(frequency)
+            .arg(running ? QStringLiteral("运行中")
+                         : QStringLiteral("已停止")));
+    lblPtoStatus->setStyleSheet(
+            running
+            ? QStringLiteral("color:#008000;font-weight:bold;")
+            : QStringLiteral("color:#cc0000;font-weight:bold;"));
+    logMessage(QStringLiteral("PTO 通道%1 读取: 频率=%2 Hz，%3")
+               .arg(channel).arg(frequency)
+               .arg(running ? QStringLiteral("运行中")
+                            : QStringLiteral("已停止")));
+}
+
+void MainWindow::on_btnDiCounterStart_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("DI 频率计数仅支持 WinUSB 通信库"));
+        return;
+    }
+    const bool ok = m_driver->startDiFrequencyCounter();
+    lblDiSummary->setText(
+            ok ? QStringLiteral("计数已开始，请稍候再读取结果")
+               : QStringLiteral("启动 DI 频率计数失败"));
+    logMessage(ok
+               ? QStringLiteral("DI 频率计数已开始")
+               : QStringLiteral("DI 频率计数启动失败"));
+}
+
+void MainWindow::on_btnDiCounterRead_clicked()
+{
+    if (!m_connected || !m_driver->supportsExtendedApi()) {
+        logMessage(QStringLiteral("DI 频率计数仅支持 WinUSB 通信库"));
+        return;
+    }
+
+    quint32 totalCount = 0;
+    quint32 elapsedMs = 0;
+    if (!m_driver->readDiCounterSummary(&totalCount, &elapsedMs)) {
+        logMessage(QStringLiteral("读取 DI 计数汇总失败"));
+        lblDiSummary->setText(QStringLiteral("总计数: 读取失败"));
+        return;
+    }
+
+    const double averageFrequency = elapsedMs > 0
+            ? static_cast<double>(totalCount) * 1000.0
+              / static_cast<double>(elapsedMs)
+            : 0.0;
+    lblDiSummary->setText(
+            QStringLiteral("总计数: %1，测量时长: %2 ms，平均频率: %3 Hz")
+            .arg(totalCount)
+            .arg(elapsedMs)
+            .arg(averageFrequency, 0, 'f', 2));
+
+    for (int i = 0; i < kDiChannelCount; ++i) {
+        const quint32 count =
+                m_driver->readDiChannelCount(static_cast<quint8>(i));
+        const double frequency = elapsedMs > 0
+                ? static_cast<double>(count) * 1000.0
+                  / static_cast<double>(elapsedMs)
+                : 0.0;
+        tblDiChannels->item(i, 1)->setText(QString::number(count));
+        tblDiChannels->item(i, 2)->setText(
+                QStringLiteral("%1 Hz").arg(frequency, 0, 'f', 2));
+    }
+    logMessage(
+            QStringLiteral("DI 计数已读取: 总数=%1，时长=%2 ms，平均频率=%3 Hz")
+            .arg(totalCount).arg(elapsedMs)
+            .arg(averageFrequency, 0, 'f', 2));
+}
+
+void MainWindow::logMessage(const QString &message)
+{
+    if (!txtLog) {
+        return;
+    }
+    const QString timestamp =
+            QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss.zzz"));
+    txtLog->append(QStringLiteral("[%1] %2").arg(timestamp, message));
 }
 
 void MainWindow::on_btnClearLog_clicked()
