@@ -77,11 +77,25 @@ jobs:
 
           New-Item -ItemType Directory -Force $dist | Out-Null
           Copy-Item $exe.FullName $dist
-          if (-not (Get-Command windeployqt -ErrorAction SilentlyContinue)) {
-            throw "windeployqt was not found in PATH"
+
+          $qtBin = Join-Path $env:QT_ROOT_DIR "bin"
+          foreach ($dll in @("Qt5Core.dll", "Qt5Gui.dll", "Qt5Widgets.dll")) {
+            Copy-Item (Join-Path $qtBin $dll) $dist
           }
-          windeployqt --release --compiler-runtime --no-translations --no-opengl-sw --dir $dist "$dist\QtGpioControl.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $gxx = Get-Command g++.exe -ErrorAction Stop
+          $mingwBin = Split-Path $gxx.Source
+          foreach ($dll in @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll")) {
+            $source = Join-Path $qtBin $dll
+            if (-not (Test-Path $source)) {
+              $source = Join-Path $mingwBin $dll
+            }
+            Copy-Item $source $dist
+          }
+
+          New-Item -ItemType Directory -Force "$dist\platforms", "$dist\styles" | Out-Null
+          Copy-Item "$env:QT_ROOT_DIR\plugins\platforms\qwindows.dll" "$dist\platforms\"
+          Copy-Item "$env:QT_ROOT_DIR\plugins\styles\qwindowsvistastyle.dll" "$dist\styles\"
 
           New-Item -ItemType Directory -Force "$dist\lib\hid\win64", "$dist\lib\winusb\win64" | Out-Null
           Copy-Item lib\hid\win64\libgpiopwn.dll "$dist\lib\hid\win64\"
@@ -99,6 +113,7 @@ jobs:
           Compress-Archive -Path "$dist\*" -DestinationPath $zip -CompressionLevel Optimal
           New-Item -ItemType Directory -Force artifacts\windows | Out-Null
           Move-Item $zip artifacts\windows\
+          Get-ChildItem $dist -Recurse | Select-Object FullName
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
