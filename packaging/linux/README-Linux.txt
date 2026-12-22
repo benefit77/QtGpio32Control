@@ -4,8 +4,21 @@ QtGpioControl Linux AppImage
 支持 x86_64 Linux，AppImage 在 Ubuntu 16.04（glibc 2.23）环境中构建，
 设计为可在 Ubuntu 16.04 及更新的兼容发行版上运行。
 
-无需安装 Qt。AppImage 内已包含 Qt 运行库、平台插件、HID/WinUSB 通信库
-以及 libusb-1.0。
+无需安装 Qt。AppImage 内已包含 Qt 运行库、xcb 平台插件、libusb-1.0
+和内嵌中文字体。
+
+HID/WinUSB 通信库不内嵌，必须与 AppImage 放在同一目录：
+
+    QtGpioControl-*.AppImage
+    lib/
+    ├── hid/linux64/libgpiopwn.so
+    └── winusb/linux64/libgpiopwn.so
+
+推荐直接解压发布页提供的完整 x86_64.tar.gz，解压后的目录已经包含
+AppImage 和 lib/，可直接运行。
+
+如果只下载了单独的 AppImage，则需要把 linux64-libs.tar.gz 解压到
+AppImage 所在目录。
 
 运行：
 
@@ -30,6 +43,12 @@ Linux 访问 USB 设备通常需要 udev 权限。进入“未连接”状态的
 
     HID    - 固定使用 V1.2.0 库
     WinUSB - 当前使用 V1.2.6+ 库，后续可直接替换升级
+
+更新 WinUSB 时，直接替换：
+
+    lib/winusb/linux64/libgpiopwn.so
+
+无需重新制作或重新编译 AppImage。
 
 注意：DO 开关速度测试会真实、快速地切换所输出的通道。运行前请确认负载可以
 承受快速通断。

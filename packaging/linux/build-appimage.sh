@@ -70,14 +70,8 @@ make -j"$(nproc)"
 APP_DIR="$(mktemp -d "${BUILD_ROOT}/AppDir.XXXXXX")"
 mkdir -p \
     "${APP_DIR}/usr/bin" \
-    "${APP_DIR}/usr/lib/hid/linux64" \
-    "${APP_DIR}/usr/lib/winusb/linux64" \
     "${APP_DIR}/usr/plugins/platforms" \
     "${APP_DIR}/usr/share/doc/qtgpiocontrol/licenses/font"
-cp "${ROOT_DIR}/lib/hid/linux64/libgpiopwn.so" \
-    "${APP_DIR}/usr/lib/hid/linux64/"
-cp "${ROOT_DIR}/lib/winusb/linux64/libgpiopwn.so" \
-    "${APP_DIR}/usr/lib/winusb/linux64/"
 cp "${ROOT_DIR}/packaging/linux/README-Linux.txt" \
     "${APP_DIR}/usr/share/doc/qtgpiocontrol/"
 cp "${ROOT_DIR}/assets/licenses/"*.txt \
@@ -129,4 +123,34 @@ fi
 OUTPUT_NAME="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-x86_64.AppImage"
 mv "${GENERATED_APPIMAGE}" "${RELEASE_DIR}/${OUTPUT_NAME}"
 chmod +x "${RELEASE_DIR}/${OUTPUT_NAME}"
+
+# Keep vendor communication libraries replaceable next to the AppImage.
+# They are intentionally not embedded into the AppImage filesystem.
+mkdir -p \
+    "${RELEASE_DIR}/lib/hid/linux64" \
+    "${RELEASE_DIR}/lib/winusb/linux64"
+cp "${ROOT_DIR}/lib/hid/linux64/libgpiopwn.so" \
+    "${RELEASE_DIR}/lib/hid/linux64/"
+cp "${ROOT_DIR}/lib/winusb/linux64/libgpiopwn.so" \
+    "${RELEASE_DIR}/lib/winusb/linux64/"
+cp "${ROOT_DIR}/packaging/linux/README-Linux.txt" "${RELEASE_DIR}/"
+
+LIB_ARCHIVE="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-linux64-libs.tar.gz"
+tar -C "${RELEASE_DIR}" -czf "${RELEASE_DIR}/${LIB_ARCHIVE}" \
+    lib README-Linux.txt
+
+BUNDLE_BASENAME="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-x86_64"
+BUNDLE_ROOT="$(mktemp -d "${BUILD_ROOT}/bundle.XXXXXX")"
+BUNDLE_DIR="${BUNDLE_ROOT}/${BUNDLE_BASENAME}"
+mkdir -p "${BUNDLE_DIR}"
+cp "${RELEASE_DIR}/${OUTPUT_NAME}" "${BUNDLE_DIR}/"
+cp "${RELEASE_DIR}/README-Linux.txt" "${BUNDLE_DIR}/"
+cp -a "${RELEASE_DIR}/lib" "${BUNDLE_DIR}/"
+
+BUNDLE_ARCHIVE="${BUNDLE_BASENAME}.tar.gz"
+tar -C "${BUNDLE_ROOT}" -czf "${RELEASE_DIR}/${BUNDLE_ARCHIVE}" \
+    "${BUNDLE_BASENAME}"
+
 printf 'Created %s\n' "${RELEASE_DIR}/${OUTPUT_NAME}"
+printf 'Created %s\n' "${RELEASE_DIR}/${LIB_ARCHIVE}"
+printf 'Created %s\n' "${RELEASE_DIR}/${BUNDLE_ARCHIVE}"

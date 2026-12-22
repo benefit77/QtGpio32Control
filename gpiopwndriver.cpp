@@ -165,6 +165,17 @@ QString GpioDriver::findLibrary(ApiVersion version) const
         libraryRoots.append(environmentRoot);
     }
 
+    // AppImage's runtime exports the original .AppImage path. Use it to find
+    // replaceable communication libraries beside the AppImage rather than
+    // inside the mounted, read-only AppDir.
+    const QString appImagePath =
+            QString::fromLocal8Bit(qgetenv("APPIMAGE")).trimmed();
+    if (!appImagePath.isEmpty()) {
+        const QDir appImageDir(QFileInfo(appImagePath).absolutePath());
+        libraryRoots.append(appImageDir.filePath(QStringLiteral("lib")));
+        libraryRoots.append(appImageDir.absolutePath());
+    }
+
     // During development the executable is usually inside a build directory.
     // Walk up to the repository root; for deployment, lib/ beside the
     // executable is found on the first iteration.
@@ -255,7 +266,8 @@ bool GpioDriver::load(ApiVersion version, QString *errorMessage)
     if (path.isEmpty()) {
         if (errorMessage) {
             *errorMessage = QStringLiteral(
-                    "未找到 %1 通信库：lib/%2/%3/%4。请检查部署目录，"
+                    "未找到 %1 通信库：lib/%2/%3/%4。"
+                    "请将 lib 目录放在 AppImage/可执行文件同目录；"
                     "WinUSB Jetson 库需由 SDK 单独提供。")
                     .arg(apiVersionName(),
                          apiDirectory(version),

@@ -160,7 +160,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-package
-          path: build/release/*.AppImage
+          path: |
+            build/release/*.AppImage
+            build/release/*.tar.gz
           if-no-files-found: error
 
   release:
@@ -208,4 +210,5 @@ jobs:
           files: |
             release-files/*.zip
             release-files/*.AppImage
+            release-files/*.tar.gz
             release-files/SHA256SUMS.txt
