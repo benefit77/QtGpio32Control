@@ -1,7 +1,9 @@
 QtGpioControl Linux AppImage
 ============================
 
-支持 x86_64 Linux，AppImage 在 Ubuntu 16.04（glibc 2.23）环境中构建，
+Architecture: @TARGET_ARCH@
+
+支持 @TARGET_ARCH@ Linux，AppImage 在 Ubuntu 16.04（glibc 2.23）环境中构建，
 设计为可在 Ubuntu 16.04 及更新的兼容发行版上运行。
 
 无需安装 Qt。AppImage 内已包含 Qt 运行库、xcb 平台插件、libusb-1.0
@@ -11,13 +13,13 @@ HID/WinUSB 通信库不内嵌，必须与 AppImage 放在同一目录：
 
     QtGpioControl-*.AppImage
     lib/
-    ├── hid/linux64/libgpiopwn.so
-    └── winusb/linux64/libgpiopwn.so
+    ├── hid/@LIBS_SUBDIR@/libgpiopwn.so
+    └── winusb/@LIBS_SUBDIR@/libgpiopwn.so
 
-推荐直接解压发布页提供的完整 x86_64.tar.gz，解压后的目录已经包含
+推荐直接解压发布页提供的完整 @TARGET_ARCH@.tar.gz，解压后的目录已经包含
 AppImage 和 lib/，可直接运行。
 
-如果只下载了单独的 AppImage，则需要把 linux64-libs.tar.gz 解压到
+如果只下载了单独的 AppImage，则需要把 @LIBS_SUBDIR@-libs.tar.gz 解压到
 AppImage 所在目录。
 
 运行：
@@ -46,9 +48,13 @@ Linux 访问 USB 设备通常需要 udev 权限。进入“未连接”状态的
 
 更新 WinUSB 时，直接替换：
 
-    lib/winusb/linux64/libgpiopwn.so
+    lib/winusb/@LIBS_SUBDIR@/libgpiopwn.so
 
 无需重新制作或重新编译 AppImage。
+
+说明：当前资料只提供 ARM64 的 HID 库，没有 WinUSB 的 ARM64 库。因此
+aarch64/Jetson 完整包默认只包含 lib/hid/jetson64。取得厂商 ARM64 WinUSB
+库后，把它放到 lib/winusb/jetson64/libgpiopwn.so 即可启用 WinUSB。
 
 注意：DO 开关速度测试会真实、快速地切换所输出的通道。运行前请确认负载可以
 承受快速通断。

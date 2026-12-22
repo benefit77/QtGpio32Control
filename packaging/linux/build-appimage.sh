@@ -2,14 +2,33 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BUILD_ROOT="${ROOT_DIR}/build/appimage"
 RELEASE_DIR="${ROOT_DIR}/build/release"
-TOOLS_DIR="${BUILD_ROOT}/tools"
 PACKAGE_VERSION="${VERSION:-2.0.0}"
 PACKAGE_SUFFIX="${PACKAGE_SUFFIX:-ubuntu1604}"
 
+MACHINE_ARCH="${TARGET_ARCH:-$(uname -m)}"
+case "${MACHINE_ARCH}" in
+    x86_64|amd64)
+        TARGET_ARCH="x86_64"
+        LIBS_SUBDIR="linux64"
+        LINUXDEPLOY_ASSET="linuxdeploy-x86_64.AppImage"
+        LINUXDEPLOY_SHA256="c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d"
+        ;;
+    aarch64|arm64)
+        TARGET_ARCH="aarch64"
+        LIBS_SUBDIR="jetson64"
+        LINUXDEPLOY_ASSET="linuxdeploy-aarch64.AppImage"
+        LINUXDEPLOY_SHA256="620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff"
+        ;;
+    *)
+        echo "Unsupported build architecture: ${MACHINE_ARCH}" >&2
+        exit 1
+        ;;
+esac
+
+BUILD_ROOT="${ROOT_DIR}/build/appimage-${TARGET_ARCH}"
+TOOLS_DIR="${BUILD_ROOT}/tools"
 LINUXDEPLOY_VERSION="1-alpha-20251107-1"
-LINUXDEPLOY_SHA256="c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d"
 
 if [[ "${SKIP_APT:-0}" != "1" ]]; then
     # Prevent package post-install scripts from trying to start host services
@@ -52,9 +71,9 @@ download_tool() {
 }
 
 download_tool \
-    "https://github.com/linuxdeploy/linuxdeploy/releases/download/${LINUXDEPLOY_VERSION}/linuxdeploy-x86_64.AppImage" \
+    "https://github.com/linuxdeploy/linuxdeploy/releases/download/${LINUXDEPLOY_VERSION}/${LINUXDEPLOY_ASSET}" \
     "${LINUXDEPLOY_SHA256}" \
-    "${TOOLS_DIR}/linuxdeploy-x86_64.AppImage"
+    "${TOOLS_DIR}/${LINUXDEPLOY_ASSET}"
 
 mkdir -p "${BUILD_ROOT}/qmake"
 cd "${BUILD_ROOT}/qmake"
@@ -67,12 +86,19 @@ fi
 "${QMAKE_BIN}" "${ROOT_DIR}/QtGpioControl.pro" "CONFIG+=release"
 make -j"$(nproc)"
 
+PACKAGE_README="${BUILD_ROOT}/README-Linux-${TARGET_ARCH}.txt"
+sed \
+    -e "s/@TARGET_ARCH@/${TARGET_ARCH}/g" \
+    -e "s/@LIBS_SUBDIR@/${LIBS_SUBDIR}/g" \
+    "${ROOT_DIR}/packaging/linux/README-Linux.txt" \
+    > "${PACKAGE_README}"
+
 APP_DIR="$(mktemp -d "${BUILD_ROOT}/AppDir.XXXXXX")"
 mkdir -p \
     "${APP_DIR}/usr/bin" \
     "${APP_DIR}/usr/plugins/platforms" \
     "${APP_DIR}/usr/share/doc/qtgpiocontrol/licenses/font"
-cp "${ROOT_DIR}/packaging/linux/README-Linux.txt" \
+cp "${PACKAGE_README}" \
     "${APP_DIR}/usr/share/doc/qtgpiocontrol/"
 cp "${ROOT_DIR}/assets/licenses/"*.txt \
     "${APP_DIR}/usr/share/doc/qtgpiocontrol/licenses/"
@@ -91,7 +117,7 @@ printf '[Paths]\nPrefix = ../\nPlugins = plugins\n' \
     > "${APP_DIR}/usr/bin/qt.conf"
 
 export APPIMAGE_EXTRACT_AND_RUN=1
-export ARCH=x86_64
+export ARCH="${TARGET_ARCH}"
 export LINUXDEPLOY_OUTPUT_VERSION="${PACKAGE_VERSION}"
 export QMAKE="${QMAKE_BIN}"
 unset VERSION
@@ -104,7 +130,7 @@ if [[ -z "${LIBUSB_LIBRARY}" || ! -f "${LIBUSB_LIBRARY}" ]]; then
 fi
 
 cd "${BUILD_ROOT}"
-"${TOOLS_DIR}/linuxdeploy-x86_64.AppImage" \
+"${TOOLS_DIR}/${LINUXDEPLOY_ASSET}" \
     --appimage-extract-and-run \
     --appdir "${APP_DIR}" \
     --executable "${BUILD_ROOT}/qmake/QtGpioControl" \
@@ -120,32 +146,36 @@ if [[ -z "${GENERATED_APPIMAGE}" ]]; then
     exit 1
 fi
 
-OUTPUT_NAME="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-x86_64.AppImage"
+OUTPUT_NAME="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-${TARGET_ARCH}.AppImage"
 mv "${GENERATED_APPIMAGE}" "${RELEASE_DIR}/${OUTPUT_NAME}"
 chmod +x "${RELEASE_DIR}/${OUTPUT_NAME}"
 
 # Keep vendor communication libraries replaceable next to the AppImage.
 # They are intentionally not embedded into the AppImage filesystem.
-mkdir -p \
-    "${RELEASE_DIR}/lib/hid/linux64" \
-    "${RELEASE_DIR}/lib/winusb/linux64"
-cp "${ROOT_DIR}/lib/hid/linux64/libgpiopwn.so" \
-    "${RELEASE_DIR}/lib/hid/linux64/"
-cp "${ROOT_DIR}/lib/winusb/linux64/libgpiopwn.so" \
-    "${RELEASE_DIR}/lib/winusb/linux64/"
-cp "${ROOT_DIR}/packaging/linux/README-Linux.txt" "${RELEASE_DIR}/"
+LIBS_STAGE="$(mktemp -d "${BUILD_ROOT}/libs.XXXXXX")"
+mkdir -p "${LIBS_STAGE}/lib/hid/${LIBS_SUBDIR}"
+cp "${ROOT_DIR}/lib/hid/${LIBS_SUBDIR}/libgpiopwn.so" \
+    "${LIBS_STAGE}/lib/hid/${LIBS_SUBDIR}/"
+if [[ -f "${ROOT_DIR}/lib/winusb/${LIBS_SUBDIR}/libgpiopwn.so" ]]; then
+    mkdir -p "${LIBS_STAGE}/lib/winusb/${LIBS_SUBDIR}"
+    cp "${ROOT_DIR}/lib/winusb/${LIBS_SUBDIR}/libgpiopwn.so" \
+        "${LIBS_STAGE}/lib/winusb/${LIBS_SUBDIR}/"
+else
+    echo "WinUSB library is not available for ${TARGET_ARCH}; HID only" >&2
+fi
+cp "${PACKAGE_README}" "${LIBS_STAGE}/README-Linux.txt"
 
-LIB_ARCHIVE="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-linux64-libs.tar.gz"
-tar -C "${RELEASE_DIR}" -czf "${RELEASE_DIR}/${LIB_ARCHIVE}" \
+LIB_ARCHIVE="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-${LIBS_SUBDIR}-libs.tar.gz"
+tar -C "${LIBS_STAGE}" -czf "${RELEASE_DIR}/${LIB_ARCHIVE}" \
     lib README-Linux.txt
 
-BUNDLE_BASENAME="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-x86_64"
+BUNDLE_BASENAME="QtGpioControl-${PACKAGE_VERSION}-${PACKAGE_SUFFIX}-${TARGET_ARCH}"
 BUNDLE_ROOT="$(mktemp -d "${BUILD_ROOT}/bundle.XXXXXX")"
 BUNDLE_DIR="${BUNDLE_ROOT}/${BUNDLE_BASENAME}"
 mkdir -p "${BUNDLE_DIR}"
 cp "${RELEASE_DIR}/${OUTPUT_NAME}" "${BUNDLE_DIR}/"
-cp "${RELEASE_DIR}/README-Linux.txt" "${BUNDLE_DIR}/"
-cp -a "${RELEASE_DIR}/lib" "${BUNDLE_DIR}/"
+cp "${PACKAGE_README}" "${BUNDLE_DIR}/README-Linux.txt"
+cp -a "${LIBS_STAGE}/lib" "${BUNDLE_DIR}/"
 
 BUNDLE_ARCHIVE="${BUNDLE_BASENAME}.tar.gz"
 tar -C "${BUNDLE_ROOT}" -czf "${RELEASE_DIR}/${BUNDLE_ARCHIVE}" \

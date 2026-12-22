@@ -123,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   linux:
-    name: Ubuntu 16.04+ AppImage
+    name: Ubuntu 16.04+ x64 AppImage
     runs-on: ubuntu-22.04
 
     steps:
@@ -165,12 +165,62 @@ jobs:
             build/release/*.tar.gz
           if-no-files-found: error
 
+  linux-arm64:
+    name: Ubuntu 16.04+ ARM64 AppImage
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            version="${{ github.event.inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ -z "${version}" || "${version}" == "main" ]]; then
+            version="2.0.0-dev"
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Enable ARM64 emulation
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build ARM64 AppImage in Ubuntu 16.04 container
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker run --rm \
+            --platform linux/arm64 \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -w /workspace \
+            -e VERSION="${VERSION}" \
+            arm64v8/ubuntu:16.04 \
+            bash packaging/linux/build-appimage.sh
+          sudo chown -R "$(id -u):$(id -g)" build
+
+      - name: Upload ARM64 Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-package
+          path: |
+            build/release/*aarch64*
+            build/release/*jetson64-libs.tar.gz
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs:
       - windows
       - linux
+      - linux-arm64
     runs-on: ubuntu-22.04
 
     steps:
