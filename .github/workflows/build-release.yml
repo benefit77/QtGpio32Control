@@ -167,7 +167,7 @@ jobs:
 
   linux-arm64:
     name: Ubuntu 16.04+ ARM64 AppImage
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04-arm
 
     steps:
       - name: Checkout
@@ -187,17 +187,11 @@ jobs:
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
-      - name: Enable ARM64 emulation
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
-
       - name: Build ARM64 AppImage in Ubuntu 16.04 container
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           docker run --rm \
-            --platform linux/arm64 \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -w /workspace \
             -e VERSION="${VERSION}" \
