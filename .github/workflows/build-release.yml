@@ -65,8 +65,21 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           $dist = "dist"
+          $exe = Get-ChildItem -Path build\windows -Recurse -Filter QtGpioControl.exe |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $exe) {
+            Write-Host "Files under build\windows:"
+            Get-ChildItem -Path build\windows -Recurse | Select-Object FullName
+            throw "QtGpioControl.exe was not found under build\windows"
+          }
+          Write-Host "Built executable: $($exe.FullName)"
+
           New-Item -ItemType Directory -Force $dist | Out-Null
-          Copy-Item build\windows\out\QtGpioControl.exe $dist
+          Copy-Item $exe.FullName $dist
+          if (-not (Get-Command windeployqt -ErrorAction SilentlyContinue)) {
+            throw "windeployqt was not found in PATH"
+          }
           windeployqt --release --compiler-runtime --no-translations --no-opengl-sw --dir $dist "$dist\QtGpioControl.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -77,7 +90,8 @@ jobs:
           Copy-Item packaging\windows\install-vc-runtime.bat $dist
           New-Item -ItemType Directory -Force "$dist\licenses\font" | Out-Null
           Copy-Item assets\licenses\*.txt "$dist\licenses\"
-          Copy-Item assets\fonts\NOTICE.txt, assets\fonts\LICENSE-Apache-2.0.txt "$dist\licenses\font\"
+          Copy-Item -Path assets\fonts\NOTICE.txt,assets\fonts\LICENSE-Apache-2.0.txt `
+            -Destination "$dist\licenses\font\"
 
           Invoke-WebRequest -Uri "https://aka.ms/vs/16/release/vc_redist.x64.exe" -OutFile "$dist\VC_redist.x64.exe"
 
