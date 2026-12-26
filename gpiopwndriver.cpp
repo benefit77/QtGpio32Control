@@ -1,4 +1,5 @@
 #include "gpiopwndriver.h"
+#include "gpio15backend.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -103,6 +104,8 @@ GpioDriver::GpioDriver()
     : m_version(ApiVersion::Hid)
     , m_library(nullptr)
     , m_functions(new Functions)
+    , m_gpio15(new Gpio15Backend)
+    , m_backendSelected(false)
     , m_extendedApi(false)
     , m_deviceInitialized(false)
 #if defined(Q_OS_LINUX)
@@ -114,6 +117,8 @@ GpioDriver::GpioDriver()
 GpioDriver::~GpioDriver()
 {
     unload();
+    delete m_gpio15;
+    m_gpio15 = nullptr;
     delete m_functions;
 }
 
@@ -134,9 +139,15 @@ QString GpioDriver::platformDirectory()
 
 QString GpioDriver::apiDirectory(ApiVersion version)
 {
-    return version == ApiVersion::WinUsb
-            ? QStringLiteral("winusb")
-            : QStringLiteral("hid");
+    switch (version) {
+    case ApiVersion::WinUsb:
+        return QStringLiteral("winusb");
+    case ApiVersion::Gpio15:
+        return QStringLiteral("gpio15");
+    case ApiVersion::Hid:
+    default:
+        return QStringLiteral("hid");
+    }
 }
 
 QString GpioDriver::libraryFileName()
@@ -251,10 +262,24 @@ void GpioDriver::resetFunctionTable()
     m_extendedApi = false;
 }
 
+bool GpioDriver::hasLibraryBackend() const
+{
+    return isLoaded()
+            && m_version != ApiVersion::Gpio15
+            && m_library
+            && m_functions->init;
+}
+
 bool GpioDriver::load(ApiVersion version, QString *errorMessage)
 {
     unload();
     m_version = version;
+
+    if (version == ApiVersion::Gpio15) {
+        m_libraryPath = QStringLiteral("15GPIO 内置 CH341 后端");
+        m_backendSelected = true;
+        return true;
+    }
 
 #if defined(Q_OS_LINUX)
     if (!loadLibusb(errorMessage)) {
@@ -400,6 +425,7 @@ bool GpioDriver::load(ApiVersion version, QString *errorMessage)
             && m_functions->diCounterReadChannel;
 
     m_libraryPath = path;
+    m_backendSelected = true;
     return true;
 }
 
@@ -414,6 +440,7 @@ void GpioDriver::unload()
         m_library = nullptr;
     }
     m_libraryPath.clear();
+    m_backendSelected = false;
     resetFunctionTable();
 #if defined(Q_OS_LINUX)
     unloadLibusb();
@@ -422,7 +449,9 @@ void GpioDriver::unload()
 
 bool GpioDriver::isLoaded() const
 {
-    return m_library && m_functions->init;
+    return m_backendSelected && m_version == ApiVersion::Gpio15
+            ? true
+            : (m_backendSelected && m_library && m_functions->init);
 }
 
 GpioDriver::ApiVersion GpioDriver::apiVersion() const
@@ -437,21 +466,37 @@ QString GpioDriver::libraryPath() const
 
 QString GpioDriver::apiVersionName() const
 {
-    return m_version == ApiVersion::WinUsb
-            ? QStringLiteral("WinUSB (V1.2.6+)")
-            : QStringLiteral("HID (V1.2.0)");
+    switch (m_version) {
+    case ApiVersion::WinUsb:
+        return QStringLiteral("WinUSB (V1.2.6+)");
+    case ApiVersion::Gpio15:
+        return QStringLiteral("15GPIO");
+    case ApiVersion::Hid:
+    default:
+        return QStringLiteral("HID (V1.2.0)");
+    }
 }
 
 bool GpioDriver::supportsExtendedApi() const
 {
-    return isLoaded() && m_version == ApiVersion::WinUsb && m_extendedApi;
+    return hasLibraryBackend()
+            && m_version == ApiVersion::WinUsb
+            && m_extendedApi;
 }
 
 bool GpioDriver::supportsBulkOutput() const
 {
-    return isLoaded()
+    if (m_version == ApiVersion::Gpio15) {
+        return isLoaded();
+    }
+    return hasLibraryBackend()
             && m_version == ApiVersion::WinUsb
             && m_functions->setAllOutputLevels;
+}
+
+bool GpioDriver::isGpio15() const
+{
+    return m_version == ApiVersion::Gpio15;
 }
 
 bool GpioDriver::initDevice()
@@ -460,6 +505,13 @@ bool GpioDriver::initDevice()
         return false;
     }
     if (m_deviceInitialized) {
+        return true;
+    }
+    if (m_version == ApiVersion::Gpio15) {
+        if (!m_gpio15->openDevice(0)) {
+            return false;
+        }
+        m_deviceInitialized = true;
         return true;
     }
     if (!m_functions->init()) {
@@ -472,7 +524,9 @@ bool GpioDriver::initDevice()
 
 void GpioDriver::deinitDevice()
 {
-    if (m_deviceInitialized && m_functions->deinit) {
+    if (m_version == ApiVersion::Gpio15) {
+        m_gpio15->closeDevice();
+    } else if (m_deviceInitialized && m_functions->deinit) {
         m_functions->deinit();
     }
     m_deviceInitialized = false;
@@ -480,7 +534,7 @@ void GpioDriver::deinitDevice()
 
 void GpioDriver::setTransferTimeout(quint32 timeoutMs)
 {
-    if (isLoaded()) {
+    if (hasLibraryBackend()) {
         m_functions->setTransferTimeout(timeoutMs);
     }
 }
@@ -489,6 +543,19 @@ bool GpioDriver::firmwareVersionText(QString *text) const
 {
     if (!isLoaded()) {
         return false;
+    }
+
+    if (m_version == ApiVersion::Gpio15) {
+        if (text) {
+            QString value = m_gpio15->deviceName();
+            if (!m_gpio15->driverVersion().isEmpty()) {
+                value += QStringLiteral("，驱动 %1").arg(
+                        m_gpio15->driverVersion());
+            }
+            value += QStringLiteral("，7DI/8DO");
+            *text = value;
+        }
+        return true;
     }
 
     if (m_version == ApiVersion::WinUsb) {
@@ -528,6 +595,13 @@ bool GpioDriver::firmwareVersionText(QString *text) const
     return true;
 }
 
+QString GpioDriver::deviceError() const
+{
+    return m_version == ApiVersion::Gpio15
+            ? m_gpio15->lastError()
+            : QString();
+}
+
 void GpioDriver::ping()
 {
     if (supportsExtendedApi() && m_functions->ping) {
@@ -537,17 +611,29 @@ void GpioDriver::ping()
 
 quint16 GpioDriver::readInputLevels() const
 {
-    return isLoaded() ? m_functions->getAllInputLevels() : 0;
+    if (m_version == ApiVersion::Gpio15 && m_deviceInitialized) {
+        quint16 mask = 0;
+        m_gpio15->readInputMask(&mask);
+        return mask;
+    }
+    return hasLibraryBackend() ? m_functions->getAllInputLevels() : 0;
 }
 
 quint16 GpioDriver::readOutputLevels() const
 {
-    return isLoaded() ? m_functions->getAllOutputLevels() : 0;
+    if (m_version == ApiVersion::Gpio15) {
+        return m_deviceInitialized ? m_gpio15->outputMask() : 0;
+    }
+    return hasLibraryBackend() ? m_functions->getAllOutputLevels() : 0;
 }
 
 void GpioDriver::setOutputChannel(quint8 channelOrder, bool level) const
 {
-    if (isLoaded()) {
+    if (m_version == ApiVersion::Gpio15) {
+        if (m_deviceInitialized) {
+            m_gpio15->setOutputChannel(channelOrder, level);
+        }
+    } else if (hasLibraryBackend()) {
         m_functions->setOutputChannel(channelOrder, level);
     }
 }
@@ -556,6 +642,17 @@ bool GpioDriver::setAllOutputChannels(quint16 channelMask, bool level) const
 {
     if (!isLoaded()) {
         return false;
+    }
+    if (m_version == ApiVersion::Gpio15) {
+        if (!m_deviceInitialized) {
+            return false;
+        }
+        const quint16 activeMask = 0x00FF;
+        const quint16 selectedMask = channelMask & activeMask;
+        const quint16 values = level
+                ? selectedMask
+                : static_cast<quint16>(m_gpio15->outputMask() & ~selectedMask);
+        return m_gpio15->setAllOutputs(values);
     }
     // Some HID V1.2.0 binaries export this symbol, but the HID firmware
     // contract does not define it. Only WinUSB is allowed to call it.
@@ -573,12 +670,12 @@ bool GpioDriver::setAllOutputChannels(quint16 channelMask, bool level) const
 
 quint8 GpioDriver::pwmEnableMask() const
 {
-    return isLoaded() ? m_functions->pwmGetAllEndis() : 0;
+    return hasLibraryBackend() ? m_functions->pwmGetAllEndis() : 0;
 }
 
 bool GpioDriver::setPwmEnabled(quint8 channelOrder, bool enabled) const
 {
-    if (!isLoaded()) {
+    if (!hasLibraryBackend()) {
         return false;
     }
     // HID V1.2.0 uses true=stop; WinUSB uses true=enable.
@@ -590,7 +687,7 @@ bool GpioDriver::setPwmEnabled(quint8 channelOrder, bool enabled) const
 
 bool GpioDriver::pwmChannelEnabled(quint8 allChannelsMask, quint8 channelOrder) const
 {
-    if (channelOrder == 0 || channelOrder > 8) {
+    if (!hasLibraryBackend() || channelOrder == 0 || channelOrder > 8) {
         return false;
     }
     const bool bitSet = (allChannelsMask & (quint8(1) << (channelOrder - 1))) != 0;
@@ -599,36 +696,38 @@ bool GpioDriver::pwmChannelEnabled(quint8 allChannelsMask, quint8 channelOrder) 
 
 quint32 GpioDriver::pwmFrequency(quint8 channelOrder) const
 {
-    return isLoaded() ? m_functions->pwmGetFrequency(channelOrder) : 0;
+    return hasLibraryBackend() ? m_functions->pwmGetFrequency(channelOrder) : 0;
 }
 
 void GpioDriver::setPwmFrequency(quint8 channelOrder, quint32 frequencyHz) const
 {
-    if (isLoaded()) {
+    if (hasLibraryBackend()) {
         m_functions->pwmSetFrequency(channelOrder, frequencyHz);
     }
 }
 
 quint8 GpioDriver::pwmDutyRatio(quint8 channelOrder) const
 {
-    return isLoaded() ? m_functions->pwmGetDuty(channelOrder) : 0;
+    return hasLibraryBackend() ? m_functions->pwmGetDuty(channelOrder) : 0;
 }
 
 void GpioDriver::setPwmDutyRatio(quint8 channelOrder, quint8 dutyPercent) const
 {
-    if (isLoaded()) {
+    if (hasLibraryBackend()) {
         m_functions->pwmSetDuty(channelOrder, dutyPercent);
     }
 }
 
 quint16 GpioDriver::pwmOnTimeSteps(quint8 channelOrder) const
 {
-    return isLoaded() ? m_functions->pwmGetOnTimeSteps(channelOrder) : 0;
+    return hasLibraryBackend()
+            ? m_functions->pwmGetOnTimeSteps(channelOrder)
+            : 0;
 }
 
 void GpioDriver::setPwmOnTimeSteps(quint8 channelOrder, quint16 steps) const
 {
-    if (isLoaded()) {
+    if (hasLibraryBackend()) {
         m_functions->pwmSetOnTimeSteps(channelOrder, steps);
     }
 }
@@ -660,17 +759,19 @@ bool GpioDriver::stopFixedPulse(quint8 channelOrder) const
 
 float GpioDriver::adcVoltage(quint8 channelOrder) const
 {
-    return isLoaded() ? m_functions->adcGetVoltage(channelOrder) : 0.0f;
+    return hasLibraryBackend()
+            ? m_functions->adcGetVoltage(channelOrder)
+            : 0.0f;
 }
 
 quint8 GpioDriver::dacEnableMask() const
 {
-    return isLoaded() ? m_functions->dacGetAllEndis() : 0;
+    return hasLibraryBackend() ? m_functions->dacGetAllEndis() : 0;
 }
 
 bool GpioDriver::setDacEnabled(quint8 channelOrder, bool enabled) const
 {
-    if (!isLoaded()) {
+    if (!hasLibraryBackend()) {
         return false;
     }
     const bool nativeArgument =
@@ -681,7 +782,7 @@ bool GpioDriver::setDacEnabled(quint8 channelOrder, bool enabled) const
 
 bool GpioDriver::dacChannelEnabled(quint8 allChannelsMask, quint8 channelOrder) const
 {
-    if (channelOrder == 0 || channelOrder > 8) {
+    if (!hasLibraryBackend() || channelOrder == 0 || channelOrder > 8) {
         return false;
     }
     const bool bitSet = (allChannelsMask & (quint8(1) << (channelOrder - 1))) != 0;
@@ -690,12 +791,12 @@ bool GpioDriver::dacChannelEnabled(quint8 allChannelsMask, quint8 channelOrder) 
 
 quint16 GpioDriver::dacWeight(quint8 channelOrder) const
 {
-    return isLoaded() ? m_functions->dacGetWeight(channelOrder) : 0;
+    return hasLibraryBackend() ? m_functions->dacGetWeight(channelOrder) : 0;
 }
 
 void GpioDriver::setDacWeight(quint8 channelOrder, quint16 weight) const
 {
-    if (isLoaded()) {
+    if (hasLibraryBackend()) {
         m_functions->dacSetWeight(channelOrder, weight);
     }
 }

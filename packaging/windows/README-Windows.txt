@@ -26,6 +26,8 @@ KB4474419、KB4490628。若 VC 运行库安装失败，先安装这些更新并�
   - MinGW 编译器运行库
   - lib/hid/win64/libgpiopwn.dll
   - lib/winusb/win64/libgpiopwn.dll
+  - lib/gpio15/win64/CH341DLLA64.dll
+  - drivers/CH341PAR_DRIVER_INSTALLER.exe
   - Visual C++ 2015-2019 x64 运行库安装程序
   - Qt、字体和第三方组件的许可证文本
 
@@ -33,6 +35,10 @@ KB4474419、KB4490628。若 VC 运行库安装失败，先安装这些更新并�
 
   HID    - 固定使用 V1.2.0 库，不再更新
   WinUSB - 当前使用 V1.2.6+ 库，后续可直接替换升级
+  15GPIO - CH341，7 路固定 DI、8 路固定 DO
+
+使用 15GPIO 前，如果设备未出现在系统中，请以管理员身份运行
+drivers\CH341PAR_DRIVER_INSTALLER.exe 安装 CH341PAR 驱动，然后重新插拔设备。
 
 以后更新 WinUSB 库时，只替换：
 

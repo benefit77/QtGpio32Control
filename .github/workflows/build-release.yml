@@ -97,9 +97,15 @@ jobs:
           Copy-Item "$env:QT_ROOT_DIR\plugins\platforms\qwindows.dll" "$dist\platforms\"
           Copy-Item "$env:QT_ROOT_DIR\plugins\styles\qwindowsvistastyle.dll" "$dist\styles\"
 
-          New-Item -ItemType Directory -Force "$dist\lib\hid\win64", "$dist\lib\winusb\win64" | Out-Null
+          New-Item -ItemType Directory -Force `
+            "$dist\lib\hid\win64", `
+            "$dist\lib\winusb\win64", `
+            "$dist\lib\gpio15\win64", `
+            "$dist\drivers" | Out-Null
           Copy-Item lib\hid\win64\libgpiopwn.dll "$dist\lib\hid\win64\"
           Copy-Item lib\winusb\win64\libgpiopwn.dll "$dist\lib\winusb\win64\"
+          Copy-Item lib\gpio15\win64\CH341DLLA64.dll "$dist\lib\gpio15\win64\"
+          Copy-Item drivers\CH341PAR_DRIVER_INSTALLER.exe "$dist\drivers\"
           Copy-Item packaging\windows\README-Windows.txt $dist
           Copy-Item packaging\windows\install-vc-runtime.bat $dist
           New-Item -ItemType Directory -Force "$dist\licenses\font" | Out-Null

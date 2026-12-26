@@ -69,6 +69,7 @@ private slots:
 private:
     void setupUi();
     void updateConnectionState(bool connected);
+    void updateDeviceUiForSelection();
     void updateApiCapabilities();
     void updateFirmwareVersion();
     void updateInputChannelsDisplay(quint16 value);
@@ -79,10 +80,16 @@ private:
     void stopDoSpeedTest(bool completed);
     void updateDoSpeedTestResult(bool finished);
     void logMessage(const QString &message);
+    bool isGpio15Mode() const;
+    int inputChannelCount() const;
+    int outputChannelCount() const;
 
     GpioDriver *m_driver;
     bool m_connected;
     int m_fixedPulseChannel;
+    int m_pwmTabIndex;
+    int m_adcTabIndex;
+    int m_dacTabIndex;
     int m_ptoTabIndex;
     int m_diTabIndex;
 
@@ -96,6 +103,8 @@ private:
     QTabWidget *tabWidget;
 
     // GPIO
+    QGroupBox *grpInput;
+    QGroupBox *grpOutput;
     QLabel *lblInputChannels[16];
     QPushButton *btnRefreshInput;
     QTimer *inputPollTimer;
@@ -103,6 +112,7 @@ private:
     QPushButton *btnAllOutputHigh;
     QPushButton *btnAllOutputLow;
     QPushButton *btnApplyOutputs;
+    QLabel *lblResourceHint;
 
     QComboBox *cmbDoSpeedChannel;
     QSpinBox *spinDoSpeedDuration;

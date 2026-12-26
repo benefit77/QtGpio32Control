@@ -5,11 +5,12 @@
 #include <QtGlobal>
 
 class QLibrary;
+class Gpio15Backend;
 
-// Runtime adapter for the two device communication modes bundled with the
-// project:
+// Runtime adapter for the supported devices:
 //   - HID: fixed V1.2.0 library
 //   - WinUSB: V1.2.6+ library, replaceable as WinUSB releases are updated
+//   - 15GPIO: CH341, 7 fixed DI and 8 fixed DO channels
 // The libraries export the same names, so they must not be linked statically
 // into one executable. This class loads one selected library and normalizes
 // API differences (notably EndisChannel polarity).
@@ -18,7 +19,8 @@ class GpioDriver
 public:
     enum class ApiVersion {
         Hid,
-        WinUsb
+        WinUsb,
+        Gpio15
     };
 
     GpioDriver();
@@ -36,11 +38,13 @@ public:
     QString apiVersionName() const;
     bool supportsExtendedApi() const;
     bool supportsBulkOutput() const;
+    bool isGpio15() const;
 
     bool initDevice();
     void deinitDevice();
     void setTransferTimeout(quint32 timeoutMs);
     bool firmwareVersionText(QString *text) const;
+    QString deviceError() const;
 
     // WinUSB heartbeat
     void ping();
@@ -96,6 +100,7 @@ private:
     static QString libraryFileName();
     QString findLibrary(ApiVersion version) const;
     void resetFunctionTable();
+    bool hasLibraryBackend() const;
 
 #if defined(Q_OS_LINUX)
     bool loadLibusb(QString *errorMessage);
@@ -105,6 +110,8 @@ private:
     ApiVersion m_version;
     QLibrary *m_library;
     Functions *m_functions;
+    Gpio15Backend *m_gpio15;
+    bool m_backendSelected;
     bool m_extendedApi;
     bool m_deviceInitialized;
     QString m_libraryPath;

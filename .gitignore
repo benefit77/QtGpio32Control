@@ -35,6 +35,8 @@ Makefile.*
 !lib/winusb/linux64/libgpiopwn.so
 !lib/hid/win64/libgpiopwn.dll
 !lib/winusb/win64/libgpiopwn.dll
+!lib/gpio15/win64/CH341DLLA64.dll
+!drivers/CH341PAR_DRIVER_INSTALLER.exe
 
 # User-provided reference archive
 32GPIO.zip

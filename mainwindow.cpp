@@ -35,6 +35,9 @@ const int kDiChannelCount = 16;
 const float kDacReferenceVoltage = 3.3f;
 const int kApiIndexHid = 0;
 const int kApiIndexWinUsb = 1;
+const int kApiIndexGpio15 = 2;
+const int kGpio15InputCount = 7;
+const int kGpio15OutputCount = 8;
 
 QString channelLabel(int channel)
 {
@@ -48,6 +51,9 @@ MainWindow::MainWindow(QWidget *parent)
     , m_driver(new GpioDriver)
     , m_connected(false)
     , m_fixedPulseChannel(1)
+    , m_pwmTabIndex(-1)
+    , m_adcTabIndex(-1)
+    , m_dacTabIndex(-1)
     , m_ptoTabIndex(-1)
     , m_diTabIndex(-1)
     , m_doSpeedTestRunning(false)
@@ -59,7 +65,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_doSpeedTestEndMs(0)
     , m_doSpeedTestLastUiMs(0)
 {
-    setWindowTitle(QStringLiteral("GPIO 控制工具 v2.0 — HID / WinUSB"));
+    setWindowTitle(QStringLiteral("GPIO 控制工具 v2.0 — HID / WinUSB / 15GPIO"));
     resize(1000, 780);
     setupUi();
 
@@ -75,8 +81,10 @@ MainWindow::MainWindow(QWidget *parent)
     const QSettings settings;
     const int savedApiIndex = settings.value(QStringLiteral("apiVersionIndex"),
                                              kApiIndexWinUsb).toInt();
-    cmbApiVersion->setCurrentIndex(savedApiIndex == kApiIndexHid
-                                   ? kApiIndexHid : kApiIndexWinUsb);
+    cmbApiVersion->setCurrentIndex(
+            savedApiIndex >= kApiIndexHid && savedApiIndex <= kApiIndexGpio15
+            ? savedApiIndex
+            : kApiIndexWinUsb);
     connect(cmbApiVersion,
             static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
             this, &MainWindow::onApiVersionChanged);
@@ -112,11 +120,12 @@ void MainWindow::setupUi()
     // Connection controls
     QGroupBox *grpConnection = new QGroupBox(QStringLiteral("设备连接"), this);
     QHBoxLayout *connectionLayout = new QHBoxLayout(grpConnection);
-    connectionLayout->addWidget(new QLabel(QStringLiteral("通信方式:")));
+    connectionLayout->addWidget(new QLabel(QStringLiteral("设备选择:")));
 
     cmbApiVersion = new QComboBox();
     cmbApiVersion->addItem(QStringLiteral("HID"));
     cmbApiVersion->addItem(QStringLiteral("WinUSB"));
+    cmbApiVersion->addItem(QStringLiteral("15GPIO"));
     cmbApiVersion->setItemData(
             kApiIndexHid,
             QStringLiteral("HID 固定使用 V1.2.0 库，不再更新"),
@@ -124,6 +133,10 @@ void MainWindow::setupUi()
     cmbApiVersion->setItemData(
             kApiIndexWinUsb,
             QStringLiteral("WinUSB 当前使用 V1.2.6 库，后续可直接替换升级"),
+            Qt::ToolTipRole);
+    cmbApiVersion->setItemData(
+            kApiIndexGpio15,
+            QStringLiteral("CH341 15GPIO：7 路固定 DI、8 路固定 DO"),
             Qt::ToolTipRole);
     cmbApiVersion->setMinimumWidth(245);
     connectionLayout->addWidget(cmbApiVersion);
@@ -157,7 +170,7 @@ void MainWindow::setupUi()
     QWidget *pageGpio = new QWidget();
     QVBoxLayout *gpioLayout = new QVBoxLayout(pageGpio);
 
-    QGroupBox *grpInput = new QGroupBox(QStringLiteral("输入通道（读取）"));
+    grpInput = new QGroupBox(QStringLiteral("输入通道（读取）"));
     QGridLayout *inputGrid = new QGridLayout(grpInput);
     inputGrid->setSpacing(6);
     for (int i = 0; i < kGpioChannelCount; ++i) {
@@ -184,7 +197,7 @@ void MainWindow::setupUi()
     gpioLayout->addWidget(grpInput);
     gpioLayout->addLayout(inputControlLayout);
 
-    QGroupBox *grpOutput = new QGroupBox(QStringLiteral("输出通道（控制）"));
+    grpOutput = new QGroupBox(QStringLiteral("输出通道（控制）"));
     QVBoxLayout *outputLayout = new QVBoxLayout(grpOutput);
     QGridLayout *outputGrid = new QGridLayout();
     outputGrid->setSpacing(6);
@@ -252,11 +265,11 @@ void MainWindow::setupUi()
             this, &MainWindow::onDoSpeedTestToggled);
     gpioLayout->addWidget(grpDoSpeedTest);
 
-    QLabel *resourceHint = new QLabel(
+    lblResourceHint = new QLabel(
             QStringLiteral("HID 与 WinUSB 的硬件资源一致：16 路 GPI、16 路 GPO、"
                            "4 路 PWM、6 路 ADC、2 路 DAC。"));
-    resourceHint->setStyleSheet(QStringLiteral("color:#666;"));
-    gpioLayout->addWidget(resourceHint);
+    lblResourceHint->setStyleSheet(QStringLiteral("color:#666;"));
+    gpioLayout->addWidget(lblResourceHint);
     gpioLayout->addStretch();
     tabWidget->addTab(pageGpio, QStringLiteral("GPIO 控制"));
 
@@ -372,7 +385,7 @@ void MainWindow::setupUi()
             this, &MainWindow::on_btnPwmPulseRefresh_clicked);
     pwmLayout->addWidget(grpPwmFixedPulse);
     pwmLayout->addStretch();
-    tabWidget->addTab(pagePwm, QStringLiteral("PWM 控制"));
+    m_pwmTabIndex = tabWidget->addTab(pagePwm, QStringLiteral("PWM 控制"));
 
     // ADC page
     QWidget *pageAdc = new QWidget();
@@ -399,7 +412,7 @@ void MainWindow::setupUi()
     adcLayout->addStretch();
     connect(btnAdcRead, &QPushButton::clicked,
             this, &MainWindow::on_btnAdcRead_clicked);
-    tabWidget->addTab(pageAdc, QStringLiteral("ADC 采集"));
+    m_adcTabIndex = tabWidget->addTab(pageAdc, QStringLiteral("ADC 采集"));
 
     // DAC page
     QWidget *pageDac = new QWidget();
@@ -467,7 +480,7 @@ void MainWindow::setupUi()
             this, &MainWindow::on_btnDacStop_clicked);
     connect(btnDacRead, &QPushButton::clicked,
             this, &MainWindow::on_btnDacRead_clicked);
-    tabWidget->addTab(pageDac, QStringLiteral("DAC 输出"));
+    m_dacTabIndex = tabWidget->addTab(pageDac, QStringLiteral("DAC 输出"));
 
     // PTO page
     QWidget *pagePto = new QWidget();
@@ -586,6 +599,66 @@ void MainWindow::setupUi()
     grpPwmFixedPulse->setEnabled(false);
 }
 
+bool MainWindow::isGpio15Mode() const
+{
+    return cmbApiVersion
+            && cmbApiVersion->currentIndex() == kApiIndexGpio15;
+}
+
+int MainWindow::inputChannelCount() const
+{
+    return isGpio15Mode() ? kGpio15InputCount : kGpioChannelCount;
+}
+
+int MainWindow::outputChannelCount() const
+{
+    return isGpio15Mode() ? kGpio15OutputCount : kGpioChannelCount;
+}
+
+void MainWindow::updateDeviceUiForSelection()
+{
+    const bool gpio15 = isGpio15Mode();
+    const int inputs = inputChannelCount();
+    const int outputs = outputChannelCount();
+
+    grpInput->setTitle(gpio15
+            ? QStringLiteral("DI 输入通道（7 路）")
+            : QStringLiteral("输入通道（读取）"));
+    grpOutput->setTitle(gpio15
+            ? QStringLiteral("DO 输出通道（8 路）")
+            : QStringLiteral("输出通道（控制）"));
+    lblResourceHint->setText(gpio15
+            ? QStringLiteral("15GPIO：7 路固定 DI（DI1–DI7）、8 路固定 DO"
+                             "（DO1–DO8），无 PWM、ADC、DAC。")
+            : QStringLiteral("HID 与 WinUSB 的硬件资源一致：16 路 GPI、"
+                             "16 路 GPO、4 路 PWM、6 路 ADC、2 路 DAC。"));
+
+    for (int i = 0; i < kGpioChannelCount; ++i) {
+        lblInputChannels[i]->setVisible(i < inputs);
+        chkOutputChannels[i]->setVisible(i < outputs);
+        chkOutputChannels[i]->setText(
+                QStringLiteral("%1%2")
+                .arg(gpio15 ? QStringLiteral("DO") : QStringLiteral("OUT"))
+                .arg(i + 1));
+        if (!m_connected) {
+            lblInputChannels[i]->setText(
+                    QStringLiteral("%1%2: --")
+                    .arg(gpio15 ? QStringLiteral("DI")
+                                : QStringLiteral("IN"))
+                    .arg(i + 1));
+        }
+    }
+
+    const int previousChannel = cmbDoSpeedChannel->currentIndex();
+    cmbDoSpeedChannel->clear();
+    for (int i = 1; i <= outputs; ++i) {
+        cmbDoSpeedChannel->addItem(
+                gpio15 ? QStringLiteral("DO%1").arg(i) : channelLabel(i));
+    }
+    cmbDoSpeedChannel->setCurrentIndex(
+            qBound(0, previousChannel, outputs - 1));
+}
+
 void MainWindow::onApiVersionChanged(int index)
 {
     QSettings settings;
@@ -593,20 +666,30 @@ void MainWindow::onApiVersionChanged(int index)
     if (!m_connected) {
         logMessage(QStringLiteral("已选择 %1；连接设备时自动加载对应通信库")
                    .arg(cmbApiVersion->currentText()));
+        updateDeviceUiForSelection();
+        updateApiCapabilities();
     }
 }
 
 void MainWindow::on_btnConnect_clicked()
 {
-    const GpioDriver::ApiVersion version =
-            cmbApiVersion->currentIndex() == kApiIndexHid
-            ? GpioDriver::ApiVersion::Hid
-            : GpioDriver::ApiVersion::WinUsb;
-    const QString modeName = version == GpioDriver::ApiVersion::WinUsb
-            ? QStringLiteral("WinUSB (V1.2.6+)")
-            : QStringLiteral("HID (V1.2.0)");
+    GpioDriver::ApiVersion version = GpioDriver::ApiVersion::WinUsb;
+    QString modeName = QStringLiteral("WinUSB (V1.2.6+)");
+    switch (cmbApiVersion->currentIndex()) {
+    case kApiIndexHid:
+        version = GpioDriver::ApiVersion::Hid;
+        modeName = QStringLiteral("HID (V1.2.0)");
+        break;
+    case kApiIndexGpio15:
+        version = GpioDriver::ApiVersion::Gpio15;
+        modeName = QStringLiteral("15GPIO");
+        break;
+    case kApiIndexWinUsb:
+    default:
+        break;
+    }
 
-    logMessage(QStringLiteral("正在加载 %1 通信库...").arg(modeName));
+    logMessage(QStringLiteral("正在加载 %1 设备后端...").arg(modeName));
     QString error;
     if (!m_driver->load(version, &error)) {
         logMessage(QStringLiteral("错误: %1").arg(error));
@@ -614,14 +697,23 @@ void MainWindow::on_btnConnect_clicked()
         return;
     }
 
-    logMessage(QStringLiteral("已加载通信库: %1").arg(m_driver->libraryPath()));
+    logMessage(QStringLiteral("已加载设备后端: %1").arg(m_driver->libraryPath()));
     if (!m_driver->initDevice()) {
-        logMessage(QStringLiteral("错误: 设备初始化失败"));
+        const QString detail = m_driver->deviceError();
+        logMessage(detail.isEmpty()
+                ? QStringLiteral("错误: 设备初始化失败")
+                : QStringLiteral("错误: %1").arg(detail));
         m_driver->unload();
+        const QString hint = version == GpioDriver::ApiVersion::Gpio15
+                ? QStringLiteral(
+                        "15GPIO 需要 CH341PAR 驱动（Windows）或 ch34x_pis "
+                        "内核驱动（Linux），并确认设备已连接。")
+                : QStringLiteral(
+                        "请检查 USB 连接、驱动和供电，并确认所选 HID/WinUSB "
+                        "设备与硬件匹配。");
         QMessageBox::warning(
                 this, QStringLiteral("连接失败"),
-                QStringLiteral("无法初始化设备。请检查 USB 连接、驱动和供电，"
-                               "并确认所选 HID/WinUSB 通信方式与设备匹配。"));
+                QStringLiteral("无法初始化设备。\n") + hint);
         return;
     }
 
@@ -671,6 +763,7 @@ void MainWindow::on_btnPing_clicked()
 
 void MainWindow::updateConnectionState(bool connected)
 {
+    updateDeviceUiForSelection();
     btnConnect->setEnabled(!connected);
     btnDisconnect->setEnabled(connected);
     cmbApiVersion->setEnabled(!connected);
@@ -683,7 +776,9 @@ void MainWindow::updateConnectionState(bool connected)
         lblStatus->setText(QStringLiteral("未连接"));
         lblStatus->setStyleSheet(
                 QStringLiteral("color:#cc0000;font-weight:bold;"));
-        lblFirmware->setText(QStringLiteral("固件版本: --"));
+        lblFirmware->setText(isGpio15Mode()
+                ? QStringLiteral("设备信息: --")
+                : QStringLiteral("固件版本: --"));
         {
             QSignalBlocker blocker(btnDoSpeedTest);
             btnDoSpeedTest->setChecked(false);
@@ -694,7 +789,11 @@ void MainWindow::updateConnectionState(bool connected)
         lblDoSpeedResult->setText(
                 QStringLiteral("成功翻转: --，完整周期: --"));
         for (int i = 0; i < kGpioChannelCount; ++i) {
-            lblInputChannels[i]->setText(QStringLiteral("IN%1: --").arg(i + 1));
+            lblInputChannels[i]->setText(
+                    QStringLiteral("%1%2: --")
+                    .arg(isGpio15Mode() ? QStringLiteral("DI")
+                                        : QStringLiteral("IN"))
+                    .arg(i + 1));
             lblInputChannels[i]->setStyleSheet(
                     QStringLiteral("background-color:#444;color:#fff;padding:5px;"
                                    "border-radius:4px;font-weight:bold;"));
@@ -708,19 +807,35 @@ void MainWindow::updateConnectionState(bool connected)
 
 void MainWindow::updateApiCapabilities()
 {
+    const bool gpio15 = isGpio15Mode();
     const bool extended =
             m_connected && m_driver->isLoaded() && m_driver->supportsExtendedApi();
     btnPing->setEnabled(extended);
-    grpPwmFixedPulse->setEnabled(extended);
+    grpPwmFixedPulse->setEnabled(!gpio15 && extended);
+    if (m_pwmTabIndex >= 0) {
+        tabWidget->setTabEnabled(m_pwmTabIndex, !gpio15);
+    }
+    if (m_adcTabIndex >= 0) {
+        tabWidget->setTabEnabled(m_adcTabIndex, !gpio15);
+    }
+    if (m_dacTabIndex >= 0) {
+        tabWidget->setTabEnabled(m_dacTabIndex, !gpio15);
+    }
     if (m_ptoTabIndex >= 0) {
         tabWidget->setTabEnabled(m_ptoTabIndex, extended);
     }
     if (m_diTabIndex >= 0) {
         tabWidget->setTabEnabled(m_diTabIndex, extended);
     }
-    if (!extended && tabWidget->currentIndex() != 0
-            && (tabWidget->currentIndex() == m_ptoTabIndex
-                || tabWidget->currentIndex() == m_diTabIndex)) {
+    const int currentTab = tabWidget->currentIndex();
+    if (currentTab != 0
+            && ((gpio15
+                 && (currentTab == m_pwmTabIndex
+                     || currentTab == m_adcTabIndex
+                     || currentTab == m_dacTabIndex))
+                || (!extended
+                    && (currentTab == m_ptoTabIndex
+                        || currentTab == m_diTabIndex)))) {
         tabWidget->setCurrentIndex(0);
     }
 }
@@ -730,24 +845,31 @@ void MainWindow::updateFirmwareVersion()
     if (!m_connected) {
         return;
     }
+    const QString label = isGpio15Mode()
+            ? QStringLiteral("设备信息")
+            : QStringLiteral("固件版本");
     QString versionText;
     if (!m_driver->firmwareVersionText(&versionText)) {
-        lblFirmware->setText(QStringLiteral("固件版本: 读取失败"));
+        lblFirmware->setText(QStringLiteral("%1: 读取失败").arg(label));
         logMessage(
                 QStringLiteral("固件版本读取失败（通信库返回 0），"
                                "请确认设备已响应且通信方式选择正确"));
         return;
     }
-    lblFirmware->setText(QStringLiteral("固件版本: %1").arg(versionText));
-    logMessage(QStringLiteral("固件版本: %1").arg(versionText));
+    lblFirmware->setText(QStringLiteral("%1: %2").arg(label, versionText));
+    logMessage(QStringLiteral("%1: %2").arg(label, versionText));
 }
 
 void MainWindow::updateInputChannelsDisplay(quint16 value)
 {
-    for (int i = 0; i < kGpioChannelCount; ++i) {
+    const bool gpio15 = isGpio15Mode();
+    const QString prefix = gpio15
+            ? QStringLiteral("DI")
+            : QStringLiteral("IN");
+    for (int i = 0; i < inputChannelCount(); ++i) {
         const bool high = ((value >> i) & 1) != 0;
         lblInputChannels[i]->setText(
-                QStringLiteral("IN%1: %2").arg(i + 1)
+                QStringLiteral("%1%2: %3").arg(prefix).arg(i + 1)
                 .arg(high ? QStringLiteral("高") : QStringLiteral("低")));
         lblInputChannels[i]->setStyleSheet(
                 high
@@ -760,7 +882,7 @@ void MainWindow::updateInputChannelsDisplay(quint16 value)
 
 void MainWindow::updateOutputChannelsDisplay(quint16 value)
 {
-    for (int i = 0; i < kGpioChannelCount; ++i) {
+    for (int i = 0; i < outputChannelCount(); ++i) {
         chkOutputChannels[i]->setChecked(((value >> i) & 1) != 0);
     }
 }
@@ -992,11 +1114,13 @@ void MainWindow::on_btnAllOutputHigh_clicked()
         logMessage(QStringLiteral("请先连接设备"));
         return;
     }
-    for (int i = 0; i < kGpioChannelCount; ++i) {
+    const int outputs = outputChannelCount();
+    for (int i = 0; i < outputs; ++i) {
         chkOutputChannels[i]->setChecked(true);
     }
     const bool bulk = m_driver->supportsBulkOutput();
-    m_driver->setAllOutputChannels(0xFFFF, true);
+    m_driver->setAllOutputChannels(
+            outputs == kGpio15OutputCount ? 0x00FF : 0xFFFF, true);
     logMessage(bulk
                ? QStringLiteral("所有输出通道已通过批量接口置高")
                : QStringLiteral("所有输出通道已逐通道置高"));
@@ -1008,11 +1132,13 @@ void MainWindow::on_btnAllOutputLow_clicked()
         logMessage(QStringLiteral("请先连接设备"));
         return;
     }
-    for (int i = 0; i < kGpioChannelCount; ++i) {
+    const int outputs = outputChannelCount();
+    for (int i = 0; i < outputs; ++i) {
         chkOutputChannels[i]->setChecked(false);
     }
     const bool bulk = m_driver->supportsBulkOutput();
-    m_driver->setAllOutputChannels(0xFFFF, false);
+    m_driver->setAllOutputChannels(
+            outputs == kGpio15OutputCount ? 0x00FF : 0xFFFF, false);
     logMessage(bulk
                ? QStringLiteral("所有输出通道已通过批量接口置低")
                : QStringLiteral("所有输出通道已逐通道置低"));
@@ -1025,7 +1151,7 @@ void MainWindow::on_btnApplyOutputs_clicked()
         return;
     }
     quint16 bitfield = 0;
-    for (int i = 0; i < kGpioChannelCount; ++i) {
+    for (int i = 0; i < outputChannelCount(); ++i) {
         const bool level = chkOutputChannels[i]->isChecked();
         if (level) {
             bitfield |= static_cast<quint16>(1u << i);

@@ -23,11 +23,13 @@ INCLUDEPATH += $$PWD
 SOURCES += \
     main.cpp \
     mainwindow.cpp \
-    gpiopwndriver.cpp
+    gpiopwndriver.cpp \
+    gpio15backend.cpp
 
 HEADERS += \
     mainwindow.h \
-    gpiopwndriver.h
+    gpiopwndriver.h \
+    gpio15backend.h
 
 RESOURCES += \
     resources.qrc
